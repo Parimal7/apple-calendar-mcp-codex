@@ -1,0 +1,3268 @@
+import CoreLocation
+import EventKit
+import Foundation
+import MCP
+
+/// Safely extract a Date from DateComponents, ignoring week-based fields
+/// that EventKit may add (weekOfYear, yearForWeekOfYear, weekday) which can
+/// conflict with day-based fields and cause +7 day date shifts. (#18)
+func safeDateFromComponents(_ components: DateComponents?) -> Date? {
+    guard let dc = components else { return nil }
+
+    var clean = DateComponents()
+    clean.year = dc.year
+    clean.month = dc.month
+    clean.day = dc.day
+    clean.hour = dc.hour
+    clean.minute = dc.minute
+    clean.second = dc.second
+    clean.timeZone = dc.timeZone
+
+    // If we have enough day-based fields, use them
+    if dc.year != nil && dc.month != nil && dc.day != nil {
+        return Calendar.current.date(from: clean)
+    }
+
+    // Fallback: if no day-based fields, use the original .date
+    return dc.date
+}
+
+/// MCP Server for EventKit integration
+class CheICalMCPServer {
+    private let server: Server
+    private let transport: StdioTransport
+    private let accessPolicy: ToolAccessPolicy
+    private let eventKitManager = EventKitManager.shared
+    // #31: narrow `EventKitManaging` surface injected at init time so tests
+    // can supply `FakeEventKitManager` for the cleanup handler without
+    // having to fake the full 30-method EventKitManager surface. Production
+    // uses the shared singleton (D1 in design.md: protocol covers only the
+    // 3 methods the cleanup handler needs).
+    private let reminderCleanupSource: any EventKitManaging
+    private let eventCopySource: any EventCopySource
+    private let reminderWriteSource: any ReminderWriteSource
+    private let reminderReadSource: any ReminderReadSource
+    private let undoManager: CalendarUndoManager
+    private let reminderCompletionSource: any ReminderCompletionSource
+    private let dateFormatter: ISO8601DateFormatter
+
+    /// Local time formatter for user-friendly display
+    private let localDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        f.timeZone = TimeZone.current
+        return f
+    }()
+
+    /// Format a date as local time in a specific timezone
+    private func formatLocal(_ date: Date, in tz: TimeZone?) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        formatter.timeZone = tz ?? TimeZone.current
+        return formatter.string(from: date)
+    }
+
+    /// All available tools
+    private let tools: [Tool]
+
+    /// Constructor with per-feature test seams.
+    ///
+    /// `reminderCleanupSource` is the canonical example of the "narrow `*Source`
+    /// protocol" DI convention (#34, see `CLAUDE.md` "Test Seam Convention"):
+    /// production code passes nothing → defaults to `EventKitManager.shared`;
+    /// `CleanupHandlerTests` passes a `FakeEventKitManager`. New handlers that
+    /// need a test fake should add their own narrow `*Source` parameter here
+    /// rather than widening `EventKitManaging`.
+    // Internal callers default to the legacy full surface; application entry
+    // points explicitly pass the environment policy (read-only by default).
+    init(accessPolicy: ToolAccessPolicy = .readWrite,
+         reminderCleanupSource: any EventKitManaging = EventKitManager.shared,
+         reminderReadSource: any ReminderReadSource = EventKitManager.shared,
+         eventCopySource: any EventCopySource = EventKitManager.shared,
+         reminderWriteSource: any ReminderWriteSource = EventKitManager.shared,
+         undoManager: CalendarUndoManager = .shared,
+         reminderCompletionSource: any ReminderCompletionSource = EventKitManager.shared) async throws {
+        self.accessPolicy = accessPolicy
+        self.reminderCleanupSource = reminderCleanupSource
+        self.reminderReadSource = reminderReadSource
+        self.reminderCompletionSource = reminderCompletionSource
+        self.undoManager = undoManager
+        self.reminderWriteSource = reminderWriteSource
+        self.eventCopySource = eventCopySource
+
+        dateFormatter = ISO8601DateFormatter()
+        dateFormatter.formatOptions = [.withInternetDateTime]
+
+        // Define all tools
+        tools = Self.defineTools().filter { accessPolicy.allows($0.name) }
+
+        // Create server with tools capability
+        server = Server(
+            name: AppVersion.mcpServerName,
+            version: AppVersion.current,
+            capabilities: .init(tools: .init())
+        )
+
+        transport = StdioTransport()
+
+        // Register handlers
+        await registerHandlers()
+    }
+
+    func run() async throws {
+        try await server.start(transport: transport)
+        await server.waitUntilCompleted()
+    }
+
+    // MARK: - Tool Definitions
+
+    // Exposed as `internal` (not `private`) so tests can enumerate the tool
+    // list and verify every declared name is dispatched in `executeToolCall`.
+    static func defineTools() -> [Tool] {
+        [
+            // Calendar Tools
+            Tool(
+                name: "list_calendars",
+                description: "List all available calendars. Returns both event calendars and reminder lists.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "type": .object([
+                            "type": .string("string"),
+                            "description": .string("Filter by type: 'event' or 'reminder'. If not provided, returns all calendars.")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "create_calendar",
+                description: "Create a new calendar or reminder list.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "title": .object([
+                            "type": .string("string"),
+                            "description": .string("The name of the calendar")
+                        ]),
+                        "type": .object([
+                            "type": .string("string"),
+                            "description": .string("Type of calendar: 'event' or 'reminder'")
+                        ]),
+                        "color": .object([
+                            "type": .string("string"),
+                            "description": .string("Optional hex color code (e.g., '#FF5733')")
+                        ])
+                    ]),
+                    "required": .array([.string("title"), .string("type")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "delete_calendar",
+                description: "Delete a calendar by its identifier.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "id": .object([
+                            "type": .string("string"),
+                            "description": .string("The calendar identifier")
+                        ])
+                    ]),
+                    "required": .array([.string("id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "update_calendar",
+                description: "Update a calendar's properties (rename or change color).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "id": .object([
+                            "type": .string("string"),
+                            "description": .string("The calendar identifier")
+                        ]),
+                        "title": .object([
+                            "type": .string("string"),
+                            "description": .string("New calendar name")
+                        ]),
+                        "color": .object([
+                            "type": .string("string"),
+                            "description": .string("New hex color code (e.g., '#FF5733')")
+                        ])
+                    ]),
+                    "required": .array([.string("id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Event Tools
+            Tool(
+                name: "list_events",
+                description: "List calendar events in a date range with optional filtering, sorting, and limiting. Supports flexible date formats: ISO8601 (2026-01-30T00:00:00+08:00), datetime (2026-01-30T00:00:00), date only (2026-01-30), or time only (14:00).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "start_date": .object([
+                            "type": .string("string"),
+                            "description": .string("Start date (e.g., 2026-01-30T00:00:00+08:00 or 2026-01-30)")
+                        ]),
+                        "end_date": .object([
+                            "type": .string("string"),
+                            "description": .string("End date (e.g., 2026-01-30T23:59:59+08:00 or 2026-01-30)")
+                        ]),
+                        "calendar_name": .object([
+                            "type": .string("string"),
+                            "description": .string("Optional calendar name to filter by")
+                        ]),
+                        "calendar_source": .object([
+                            "type": .string("string"),
+                            "description": .string("Calendar source name (e.g., 'iCloud', 'Google', 'Exchange'). Required when multiple calendars share the same name.")
+                        ]),
+                        "filter": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("all"), .string("past"), .string("future"), .string("all_day")]),
+                            "description": .string("Filter events: 'all' (default), 'past' (ended before now), 'future' (starts after now), 'all_day' (all-day events only)")
+                        ]),
+                        "sort": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("asc"), .string("desc")]),
+                            "description": .string("Sort by start date: 'asc' (default, earliest first), 'desc' (latest first)")
+                        ]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of events to return")
+                        ]),
+                        "detail_level": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("summary"), .string("standard")]),
+                            "description": .string("Response detail: 'summary' (id, title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar — plus location when set) or 'standard' (all fields, default). Use 'summary' to reduce token usage; pass an explicit 'fields' array for finer-grained selection.")
+                        ]),
+                        "display_timezone": .object([
+                            "type": .string("string"),
+                            "description": .string("IANA timezone (e.g., 'America/Los_Angeles') for *_local fields. If omitted, each event uses its own timezone.")
+                        ]),
+                        "fields": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Field names to include per event (e.g., ['title', 'start_date_local', 'calendar']). Overrides detail_level. 'id' always included. Available: title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar, location, notes, url, is_recurring, recurrence_rules, event_recurrence_rules, structured_location, attendees, organizer")
+                        ])
+                    ]),
+                    "required": .array([.string("start_date"), .string("end_date")])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "create_event",
+                description: "Create a new calendar event with optional reminders and recurrence.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "title": .object(["type": .string("string"), "description": .string("Event title")]),
+                        "start_time": .object(["type": .string("string"), "description": .string("Start time in ISO8601 format with timezone (e.g., 2026-01-30T14:00:00+08:00)")]),
+                        "end_time": .object(["type": .string("string"), "description": .string("End time in ISO8601 format with timezone (e.g., 2026-01-30T15:00:00+08:00)")]),
+                        "notes": .object(["type": .string("string"), "description": .string("Optional event notes")]),
+                        "location": .object(["type": .string("string"), "description": .string("Optional event location")]),
+                        "url": .object(["type": .string("string"), "description": .string("Optional event URL")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Target calendar name (use list_calendars to see available options)")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "all_day": .object(["type": .string("boolean"), "description": .string("Whether this is an all-day event. Mutually exclusive with timezone — all-day events are floating calendar days (#190). Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")]),
+                        "alarms_minutes_offsets": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("integer")]),
+                            "description": .string("List of minutes before the event to trigger reminders")
+                        ]),
+                        "recurrence": .object([
+                            "type": .string("object"),
+                            "description": .string("Recurrence rule. Example: {\"frequency\": \"weekly\", \"interval\": 1, \"days_of_week\": [2,6]} for every Mon & Fri."),
+                            "properties": .object([
+                                "frequency": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("daily"), .string("weekly"), .string("monthly"), .string("yearly")]),
+                                    "description": .string("Recurrence frequency")
+                                ]),
+                                "interval": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Repeat every N units (default 1). E.g., interval=2 with frequency=weekly means every other week.")
+                                ]),
+                                "end_date": .object([
+                                    "type": .string("string"),
+                                    "description": .string("When to stop recurring (ISO8601 date). Mutually exclusive with occurrence_count.")
+                                ]),
+                                "occurrence_count": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Maximum number of occurrences. Mutually exclusive with end_date.")
+                                ]),
+                                "days_of_week": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For weekly: days to repeat (1=Sunday, 2=Monday, ..., 7=Saturday)")
+                                ]),
+                                "days_of_month": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For monthly: days of month to repeat (1-31)")
+                                ]),
+                                "excluded_occurrence_dates": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string("Occurrence dates to exclude from the series at creation (max 100; same date grammar as occurrence_date - date-only values use the event timezone). Applied with best-effort all-or-nothing semantics: on any failure the new series is removed via compensating delete (rollback failure itself is reported, never silent). Each date must resolve to an occurrence generated by the rule; the first occurrence cannot be excluded. Only supported here and on create_events_batch.")
+                                ])
+                            ]),
+                            "required": .array([.string("frequency")])
+                        ]),
+                        "timezone": .object(["type": .string("string"), "description": .string("IANA timezone identifier for the event (e.g., 'Europe/Berlin', 'America/New_York'). Sets the event's display timezone in Calendar.app.")]),
+                        "structured_location": .object([
+                            "type": .string("object"),
+                            "description": .string("Structured location with coordinates. If provided, overrides the 'location' text field."),
+                            "properties": .object([
+                                "title": .object(["type": .string("string"), "description": .string("Location name (e.g., 'Office', 'Home')")]),
+                                "latitude": .object(["type": .string("number"), "description": .string("Latitude coordinate")]),
+                                "longitude": .object(["type": .string("number"), "description": .string("Longitude coordinate")]),
+                                "radius": .object(["type": .string("number"), "description": .string("Radius in meters (default 100)")])
+                            ]),
+                            "required": .array([.string("title")])
+                        ])
+                    ]),
+                    "required": .array([.string("title"), .string("start_time"), .string("end_time"), .string("calendar_name")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "update_event",
+                description: "Update an existing calendar event. When changing the event date, providing only start_time will automatically preserve the original duration. For recurring events, use 'span' to control whether changes apply to this occurrence, future occurrences, or all.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "event_id": .object(["type": .string("string"), "description": .string("The event identifier")]),
+                        "title": .object(["type": .string("string"), "description": .string("New title")]),
+                        "start_time": .object(["type": .string("string"), "description": .string("New start time in ISO8601 format (e.g., 2026-01-31T14:00:00+08:00). If only start_time is provided, the event duration is preserved automatically.")]),
+                        "end_time": .object(["type": .string("string"), "description": .string("New end time in ISO8601 format (e.g., 2026-01-31T15:00:00+08:00). Provide this if you want to change the event duration.")]),
+                        "notes": .object(["type": .string("string"), "description": .string("New notes")]),
+                        "location": .object(["type": .string("string"), "description": .string("New location")]),
+                        "all_day": .object(["type": .string("boolean"), "description": .string("Set to true for all-day events, false for timed events. Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = unchanged.")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Move event to a different calendar")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "recurrence": .object([
+                            "type": .string("object"),
+                            "description": .string("Set or replace recurrence rule. Example: {\"frequency\": \"weekly\", \"interval\": 1, \"days_of_week\": [2,6]} for every Mon & Fri."),
+                            "properties": .object([
+                                "frequency": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("daily"), .string("weekly"), .string("monthly"), .string("yearly")]),
+                                    "description": .string("Recurrence frequency")
+                                ]),
+                                "interval": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Repeat every N units (default 1)")
+                                ]),
+                                "end_date": .object([
+                                    "type": .string("string"),
+                                    "description": .string("When to stop recurring (ISO8601 date). Mutually exclusive with occurrence_count.")
+                                ]),
+                                "occurrence_count": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Maximum number of occurrences. Mutually exclusive with end_date.")
+                                ]),
+                                "days_of_week": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For weekly: days to repeat (1=Sunday, 2=Monday, ..., 7=Saturday)")
+                                ]),
+                                "days_of_month": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For monthly: days of month to repeat (1-31)")
+                                ])
+                            ]),
+                            "required": .array([.string("frequency")])
+                        ]),
+                        "alarms_minutes_offsets": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("integer")]),
+                            "description": .string("List of minutes before the event to trigger reminders. Replaces all existing alarms. Use empty array [] to remove all alarms.")
+                        ]),
+                        "clear_recurrence": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Set to true to remove recurrence rule from event Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ]),
+                        "structured_location": .object([
+                            "type": .string("object"),
+                            "description": .string("Structured location with coordinates. If provided, overrides the 'location' text field."),
+                            "properties": .object([
+                                "title": .object(["type": .string("string"), "description": .string("Location name (e.g., 'Office', 'Home')")]),
+                                "latitude": .object(["type": .string("number"), "description": .string("Latitude coordinate")]),
+                                "longitude": .object(["type": .string("number"), "description": .string("Longitude coordinate")]),
+                                "radius": .object(["type": .string("number"), "description": .string("Radius in meters (default 100)")])
+                            ]),
+                            "required": .array([.string("title")])
+                        ]),
+                        "timezone": .object(["type": .string("string"), "description": .string("IANA timezone identifier for the event (e.g., 'Europe/Berlin', 'America/New_York'). Sets the event's display timezone.")]),
+                        "clear_timezone": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Set to true to remove per-event timezone (revert to system timezone) Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ]),
+                        "span": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("this"), .string("future"), .string("all")]),
+                            "description": .string("For recurring events: 'this' (default) updates only this occurrence, 'future' updates this and all future occurrences, 'all' updates the entire series")
+                        ]),
+                        "occurrence_date": .object([
+                            "type": .string("string"),
+                            "description": .string("For recurring events: the date of the specific occurrence to modify (e.g., '2026-03-28'). Required when span is 'this' or 'future' on recurring events.")
+                        ])
+                    ]),
+                    "required": .array([.string("event_id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "delete_event",
+                description: "Delete a calendar event. For recurring events, use the 'span' parameter (not 'delete_scope') to control scope. When span is 'this' or 'future' on a recurring event, occurrence_date is required to identify the specific occurrence.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "event_id": .object(["type": .string("string"), "description": .string("The event identifier")]),
+                        "span": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("this"), .string("future"), .string("all")]),
+                            "description": .string("For recurring events: 'this' (default) deletes only this occurrence, 'future' deletes this and all future occurrences, 'all' deletes the entire recurring series")
+                        ]),
+                        "occurrence_date": .object([
+                            "type": .string("string"),
+                            "description": .string("For recurring events: the date of the specific occurrence to act on (e.g., '2026-03-28' or '2026-03-28T09:30:00+08:00'). Required when span is 'this' or 'future' on recurring events.")
+                        ])
+                    ]),
+                    "required": .array([.string("event_id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Undo/Redo Tools
+            Tool(
+                name: "undo",
+                description: "Undo the most recent calendar or reminder operation. Returns what was undone. Only works for operations in the current server session.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "discard_id": .object(["type": .string("string"), "description": .string("Explicitly discard only the current top undo record with this UUID from undo_history. Does not modify events/reminders or create redo history; cannot be reversed. Omit for normal undo.")])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "redo",
+                description: "Redo the last undone operation. Only available after an undo.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([:])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "undo_history",
+                description: "List undoable operations with timestamps. Shows the undo stack (newest first) and redo stack.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of entries to return (default: 10)")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Reminder Tools
+            Tool(
+                name: "list_reminders",
+                description: "List reminders from the Reminders app with optional filtering, sorting, and limiting. Includes has_recurrence, full public reminder_recurrence_rules (legacy alias recurrence_rules) and due date precision.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "completed": .object(["type": .string("boolean"), "description": .string("Legacy filter: true=completed, false=incomplete, omit or JSON null=all. Must be a JSON boolean; strings and numbers are rejected even when 'filter' is supplied. Prefer using 'filter' parameter instead.")]),
+                        "filter": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("all"), .string("incomplete"), .string("completed"), .string("overdue")]),
+                            "description": .string("Filter reminders: 'all' (default), 'incomplete', 'completed', 'overdue' (incomplete with past due date). Takes priority over 'completed' parameter.")
+                        ]),
+                        "sort": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("due_date"), .string("creation_date"), .string("priority"), .string("title")]),
+                            "description": .string("Sort by: 'due_date' (default, nulls last), 'creation_date', 'priority' (high→low), 'title' (alphabetical)")
+                        ]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of reminders to return")
+                        ]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional reminder list name")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple lists share the same name.")])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "create_reminder",
+                description: "Create a new reminder.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "title": .object(["type": .string("string"), "description": .string("Reminder title")]),
+                        "notes": .object(["type": .string("string"), "description": .string("Optional notes")]),
+                        "due_date": .object(["type": .string("string"), "description": .string("Optional due date in ISO8601 format with timezone (e.g., 2026-01-30T17:00:00+08:00)")]),
+                        "priority": .object(["type": .string("integer"), "description": .string("Priority: 0=none, 1=high, 5=medium, 9=low")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Target reminder list name (use list_calendars with type='reminder' to see available options)")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple lists share the same name.")]),
+                        "recurrence": .object([
+                            "type": .string("object"),
+                            "description": .string("Recurrence rule. Example: {\"frequency\": \"daily\"} for daily reminder."),
+                            "properties": .object([
+                                "frequency": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("daily"), .string("weekly"), .string("monthly"), .string("yearly")]),
+                                    "description": .string("Recurrence frequency")
+                                ]),
+                                "interval": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Repeat every N units (default 1)")
+                                ]),
+                                "end_date": .object([
+                                    "type": .string("string"),
+                                    "description": .string("When to stop recurring (ISO8601 date). Mutually exclusive with occurrence_count.")
+                                ]),
+                                "occurrence_count": .object([
+                                    "type": .string("integer"),
+                                    "description": .string("Maximum number of occurrences. Mutually exclusive with end_date.")
+                                ]),
+                                "days_of_week": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For weekly: days to repeat (1=Sunday, 2=Monday, ..., 7=Saturday)")
+                                ]),
+                                "days_of_month": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("integer")]),
+                                    "description": .string("For monthly: days of month to repeat (1-31)")
+                                ])
+                            ]),
+                            "required": .array([.string("frequency")])
+                        ]),
+                        "tags": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Tags for the reminder (stored as #hashtag text in notes, searchable via MCP). Example: [\"grocery\", \"urgent\"]")
+                        ]),
+                        "location_trigger": .object([
+                            "type": .string("object"),
+                            "description": .string("Location-based trigger. Reminder fires when entering or leaving the geofence."),
+                            "properties": .object([
+                                "title": .object(["type": .string("string"), "description": .string("Location name (e.g., 'Home', 'Office')")]),
+                                "latitude": .object(["type": .string("number"), "description": .string("Latitude coordinate")]),
+                                "longitude": .object(["type": .string("number"), "description": .string("Longitude coordinate")]),
+                                "radius": .object(["type": .string("number"), "description": .string("Geofence radius in meters (default 100)")]),
+                                "proximity": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("enter"), .string("leave")]),
+                                    "description": .string("When to trigger: 'enter' when arriving, 'leave' when departing")
+                                ])
+                            ]),
+                            "required": .array([.string("title"), .string("latitude"), .string("longitude"), .string("proximity")])
+                        ])
+                    ]),
+                    "required": .array([.string("title"), .string("calendar_name")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "update_reminder",
+                description: "Update an existing reminder.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reminder_id": .object(["type": .string("string"), "description": .string("The reminder identifier")]),
+                        "title": .object(["type": .string("string"), "description": .string("New title")]),
+                        "notes": .object(["type": .string("string"), "description": .string("New notes")]),
+                        "due_date": .object(["type": .string("string"), "description": .string("New due date")]),
+                        "clear_due_date": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Set to true to remove due date from reminder Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ]),
+                        "priority": .object(["type": .string("integer"), "description": .string("New priority")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Move reminder to a different list")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple lists share the same name.")]),
+                        "location_trigger": .object([
+                            "type": .string("object"),
+                            "description": .string("Location-based trigger. Reminder fires when entering or leaving the geofence."),
+                            "properties": .object([
+                                "title": .object(["type": .string("string"), "description": .string("Location name (e.g., 'Home', 'Office')")]),
+                                "latitude": .object(["type": .string("number"), "description": .string("Latitude coordinate")]),
+                                "longitude": .object(["type": .string("number"), "description": .string("Longitude coordinate")]),
+                                "radius": .object(["type": .string("number"), "description": .string("Geofence radius in meters (default 100)")]),
+                                "proximity": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("enter"), .string("leave")]),
+                                    "description": .string("When to trigger: 'enter' when arriving, 'leave' when departing")
+                                ])
+                            ]),
+                            "required": .array([.string("title"), .string("latitude"), .string("longitude"), .string("proximity")])
+                        ]),
+                        "clear_location_trigger": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Set to true to remove location trigger from reminder Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ]),
+                        "tags": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Replace existing tags with these new tags (stored as #hashtag text in notes). Example: [\"grocery\", \"urgent\"]")
+                        ]),
+                        "clear_tags": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Set to true to remove all tags from reminder Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ])
+                    ]),
+                    "required": .array([.string("reminder_id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "complete_reminder",
+                description: "Mark a reminder as completed or incomplete. Read operation.status for write success; legacy is_completed is the saved object state. Recurring reminders may advance to another incomplete occurrence. next_occurrence reports confirmed or unknown; never retry completion just because the next occurrence is unknown. Annotated destructive: completing a recurring reminder advances the series irreversibly, and undo cannot restore a consumed occurrence once the identifier has rolled over. The hint is tool-wide, so clients that gate on it also prompt before reopening or completing a non-recurring reminder.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reminder_id": .object(["type": .string("string"), "description": .string("The reminder identifier")]),
+                        "completed": .object(["type": .string("boolean"), "description": .string("true=completed, false=incomplete (omit or JSON null = true). Must be a JSON boolean; strings and numbers are rejected before any write.")])
+                    ]),
+                    "required": .array([.string("reminder_id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "delete_reminder",
+                description: "Delete a reminder.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reminder_id": .object(["type": .string("string"), "description": .string("The reminder identifier")])
+                    ]),
+                    "required": .array([.string("reminder_id")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+            Tool(
+                name: "search_reminders",
+                description: "Search reminders by keyword(s) in title or notes, or filter by tag. Supports single keyword or multiple keywords with AND/OR matching. Includes has_recurrence, full public reminder_recurrence_rules (legacy alias recurrence_rules) and due date precision.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "keyword": .object(["type": .string("string"), "description": .string("Single search keyword (case-insensitive). Use this OR keywords, not both.")]),
+                        "keywords": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Multiple search keywords (use with match_mode). Example: [\"grocery\", \"urgent\"]")
+                        ]),
+                        "match_mode": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("any"), .string("all")]),
+                            "description": .string("'any' = OR (matches if ANY keyword found, default), 'all' = AND (matches only if ALL keywords found)")
+                        ]),
+                        "tag": .object(["type": .string("string"), "description": .string("Filter by tag (without # prefix). Example: \"grocery\"")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional reminder list name to filter by")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple lists share the same name.")]),
+                        "completed": .object(["type": .string("boolean"), "description": .string("Filter: true=completed, false=incomplete, omit or JSON null=all. Must be a JSON boolean; strings and numbers are rejected.")]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of reminders to return")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // New Feature Tools
+
+            // Feature 2: Search Events (enhanced with multi-keyword support)
+            Tool(
+                name: "search_events",
+                description: "Search events by keyword(s) in title, notes, or location. Supports single keyword or multiple keywords with AND/OR matching. Without date range, defaults to ±2 years from today. Tip: To find past events beyond 2 years, always specify start_date. The response includes searched_range so you can verify coverage.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "keyword": .object(["type": .string("string"), "description": .string("Single search keyword (case-insensitive). Use this OR keywords, not both.")]),
+                        "keywords": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Multiple search keywords (use with match_mode). Example: [\"meeting\", \"project\"]")
+                        ]),
+                        "match_mode": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("any"), .string("all")]),
+                            "description": .string("'any' = OR (matches if ANY keyword found, default), 'all' = AND (matches only if ALL keywords found)")
+                        ]),
+                        "start_date": .object(["type": .string("string"), "description": .string("Optional start date in ISO8601 format with timezone (e.g., 2026-01-01T00:00:00+08:00)")]),
+                        "end_date": .object(["type": .string("string"), "description": .string("Optional end date in ISO8601 format with timezone (e.g., 2026-12-31T23:59:59+08:00)")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional calendar name to filter by")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of events to return")
+                        ]),
+                        "detail_level": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("summary"), .string("standard")]),
+                            "description": .string("Response detail: 'summary' (id, title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar — plus location when set) or 'standard' (all fields, default). Use 'summary' to reduce token usage; pass an explicit 'fields' array for finer-grained selection.")
+                        ]),
+                        "display_timezone": .object([
+                            "type": .string("string"),
+                            "description": .string("IANA timezone (e.g., 'America/Los_Angeles') for *_local fields. If omitted, each event uses its own timezone.")
+                        ]),
+                        "fields": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Field names to include per event (e.g., ['title', 'start_date_local', 'calendar']). Overrides detail_level. 'id' always included. Available: title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar, location, notes, url, is_recurring, recurrence_rules, event_recurrence_rules, structured_location, attendees, organizer")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Feature 3: Quick Time Range
+            Tool(
+                name: "list_events_quick",
+                description: "List events with quick time range shortcuts. Supports international week definitions.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "range": .object([
+                            "type": .string("string"),
+                            "enum": .array([
+                                .string("today"), .string("tomorrow"),
+                                .string("this_week"), .string("next_week"),
+                                .string("this_month"), .string("next_7_days"), .string("next_30_days")
+                            ]),
+                            "description": .string("Quick time range shortcut")
+                        ]),
+                        "week_starts_on": .object([
+                            "type": .string("string"),
+                            "enum": .array([
+                                .string("system"), .string("monday"), .string("sunday"), .string("saturday")
+                            ]),
+                            "description": .string("First day of week for this_week/next_week calculations. 'system' uses locale settings (default), 'monday' for ISO 8601/Europe/Asia, 'sunday' for US/Japan, 'saturday' for Middle East.")
+                        ]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional calendar name to filter by")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "limit": .object([
+                            "type": .string("integer"),
+                            "description": .string("Maximum number of events to return")
+                        ]),
+                        "detail_level": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("summary"), .string("standard")]),
+                            "description": .string("Response detail: 'summary' (id, title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar — plus location when set) or 'standard' (all fields, default). Use 'summary' to reduce token usage; pass an explicit 'fields' array for finer-grained selection.")
+                        ]),
+                        "display_timezone": .object([
+                            "type": .string("string"),
+                            "description": .string("IANA timezone (e.g., 'America/Los_Angeles') for *_local fields. If omitted, each event uses its own timezone.")
+                        ]),
+                        "fields": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Field names to include per event (e.g., ['title', 'start_date_local', 'calendar']). Overrides detail_level. 'id' always included. Available: title, start_date, start_date_local, end_date, end_date_local, timezone, is_all_day, calendar, location, notes, url, is_recurring, recurrence_rules, event_recurrence_rules, structured_location, attendees, organizer")
+                        ])
+                    ]),
+                    "required": .array([.string("range")])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Feature 4: Batch Create Events
+            Tool(
+                name: "create_events_batch",
+                description: "PREFERRED: Create multiple events in a single call. Use this instead of calling create_event multiple times - it's faster and more reliable. Returns detailed results for each event. Also returns similar_events hints showing existing events with similar titles, so you can reuse the correct calendar name and avoid duplicates.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "events": .object([
+                            "type": .string("array"),
+                            "description": .string("Array of event objects to create"),
+                            "items": .object([
+                                "type": .string("object"),
+                                "properties": .object([
+                                    "title": .object(["type": .string("string")]),
+                                    "start_time": .object(["type": .string("string")]),
+                                    "end_time": .object(["type": .string("string")]),
+                                    "notes": .object(["type": .string("string")]),
+                                    "location": .object(["type": .string("string")]),
+                                    "calendar_name": .object(["type": .string("string"), "description": .string("Target calendar name (required)")]),
+                                    "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google')")]),
+                                    "all_day": .object(["type": .string("boolean"), "description": .string("Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")]),
+                                    "recurrence": .object([
+                                        "type": .string("object"),
+                                        "description": .string("Recurrence rule"),
+                                        "properties": .object([
+                                            "frequency": .object(["type": .string("string"), "enum": .array([.string("daily"), .string("weekly"), .string("monthly"), .string("yearly")])]),
+                                            "interval": .object(["type": .string("integer")]),
+                                            "end_date": .object(["type": .string("string")]),
+                                            "occurrence_count": .object(["type": .string("integer")]),
+                                            "days_of_week": .object(["type": .string("array"), "items": .object(["type": .string("integer")])]),
+                                            "days_of_month": .object(["type": .string("array"), "items": .object(["type": .string("integer")])]),
+                                            "excluded_occurrence_dates": .object(["type": .string("array"), "items": .object(["type": .string("string")]), "description": .string("Occurrence dates to exclude at creation (max 100, occurrence_date grammar, best-effort all-or-nothing via compensating delete; first occurrence not excludable)")])
+                                        ]),
+                                        "required": .array([.string("frequency")])
+                                    ]),
+                                    "timezone": .object(["type": .string("string"), "description": .string("IANA timezone identifier (e.g., 'Europe/Berlin')")]),
+                                    "structured_location": .object([
+                                        "type": .string("object"),
+                                        "description": .string("Structured location with coordinates"),
+                                        "properties": .object([
+                                            "title": .object(["type": .string("string")]),
+                                            "latitude": .object(["type": .string("number")]),
+                                            "longitude": .object(["type": .string("number")]),
+                                            "radius": .object(["type": .string("number")])
+                                        ]),
+                                        "required": .array([.string("title")])
+                                    ])
+                                ]),
+                                "required": .array([.string("title"), .string("start_time"), .string("end_time"), .string("calendar_name")])
+                            ])
+                        ])
+                    ]),
+                    "required": .array([.string("events")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Feature 5: Conflict Check
+            Tool(
+                name: "check_conflicts",
+                description: "Check for overlapping events in a time range.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "start_time": .object(["type": .string("string"), "description": .string("Start time to check in ISO8601 format with timezone (e.g., 2026-01-30T14:00:00+08:00)")]),
+                        "end_time": .object(["type": .string("string"), "description": .string("End time to check in ISO8601 format with timezone (e.g., 2026-01-30T15:00:00+08:00)")]),
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional calendar name to filter by")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "exclude_event_id": .object(["type": .string("string"), "description": .string("Optional event ID to exclude from check (useful for updates)")])
+                    ]),
+                    "required": .array([.string("start_time"), .string("end_time")])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Feature 6: Copy Event
+            Tool(
+                name: "copy_event",
+                description: "Copy an event to another calendar. The original event is preserved unless delete_original is true. Undo of a move restores the deleted source occurrence; the copy remains. If deletion fails after copying, inspect the target calendar before retrying.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "event_id": .object(["type": .string("string"), "description": .string("The event identifier to copy")]),
+                        "target_calendar": .object(["type": .string("string"), "description": .string("Target calendar name to copy to")]),
+                        "target_calendar_source": .object(["type": .string("string"), "description": .string("Target calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")]),
+                        "delete_original": .object(["type": .string("boolean"), "description": .string("If true, delete the original event after copying (effectively a move) Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")])
+                    ]),
+                    "required": .array([.string("event_id"), .string("target_calendar")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Feature 7: Move Events Batch
+            Tool(
+                name: "move_events_batch",
+                description: "PREFERRED: Move multiple events to another calendar in a single call. Use this instead of calling copy_event with delete_original multiple times - it's faster and more reliable. Returns detailed success/failure for each event.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "event_ids": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Array of event IDs to move")
+                        ]),
+                        "target_calendar": .object(["type": .string("string"), "description": .string("Target calendar name to move events to")]),
+                        "target_calendar_source": .object(["type": .string("string"), "description": .string("Target calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")])
+                    ]),
+                    "required": .array([.string("event_ids"), .string("target_calendar")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Feature 8: Delete Events Batch
+            Tool(
+                name: "delete_events_batch",
+                description: "Delete multiple events. Two modes: (1) by event_ids - delete specific events, (2) by calendar + date range - delete all events matching criteria. Use dry_run=true (default) to preview before deleting. Preview returns only event_id + dates (no titles or calendar names) to avoid echoing untrusted content; pipe through list_events if you need full event details.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "event_ids": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Mode 1: Array of event identifiers to delete")
+                        ]),
+                        "calendar_name": .object([
+                            "type": .string("string"),
+                            "description": .string("Mode 2: Calendar name to delete events from (use with before_date/after_date)")
+                        ]),
+                        "calendar_source": .object([
+                            "type": .string("string"),
+                            "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Required when multiple calendars share the same name.")
+                        ]),
+                        "before_date": .object([
+                            "type": .string("string"),
+                            "description": .string("Mode 2: Delete events before this date (supports flexible formats)")
+                        ]),
+                        "after_date": .object([
+                            "type": .string("string"),
+                            "description": .string("Mode 2: Delete events after this date (supports flexible formats)")
+                        ]),
+                        "dry_run": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Preview deletion without actually deleting (default: true). Set to false to execute deletion. Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")
+                        ]),
+                        "span": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("this"), .string("future"), .string("all")]),
+                            "description": .string("For recurring events: 'this' (default) deletes only this occurrence, 'future' deletes this and all future occurrences, 'all' deletes the entire recurring series")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Feature 9: Find Duplicate Events
+            Tool(
+                name: "find_duplicate_events",
+                description: "Find duplicate events across calendars. Useful before merging calendars to avoid duplicates. Matches by title (case-insensitive) and time (with configurable tolerance).",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "calendar_names": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Calendar names to check for duplicates. If empty or omitted, checks ALL calendars.")
+                        ]),
+                        "start_date": .object([
+                            "type": .string("string"),
+                            "description": .string("Start date in ISO8601 format with timezone (e.g., 2026-01-01T00:00:00+08:00)")
+                        ]),
+                        "end_date": .object([
+                            "type": .string("string"),
+                            "description": .string("End date in ISO8601 format with timezone (e.g., 2026-12-31T23:59:59+08:00)")
+                        ]),
+                        "tolerance_minutes": .object([
+                            "type": .string("integer"),
+                            "description": .string("Time tolerance in minutes for matching (default: 5). Events within this time difference are considered duplicates.")
+                        ])
+                    ]),
+                    "required": .array([.string("start_date"), .string("end_date")])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Reminder Batch Operations
+            Tool(
+                name: "create_reminders_batch",
+                description: "PREFERRED: Create multiple reminders in a single call. Use this instead of calling create_reminder multiple times - it's faster and more reliable. Returns detailed results for each reminder.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reminders": .object([
+                            "type": .string("array"),
+                            "description": .string("Array of reminder objects to create"),
+                            "items": .object([
+                                "type": .string("object"),
+                                "properties": .object([
+                                    "title": .object(["type": .string("string")]),
+                                    "notes": .object(["type": .string("string")]),
+                                    "due_date": .object(["type": .string("string"), "description": .string("Due date in ISO8601 format with timezone")]),
+                                    "priority": .object(["type": .string("integer"), "description": .string("Priority: 0=none, 1=high, 5=medium, 9=low")]),
+                                    "calendar_name": .object(["type": .string("string"), "description": .string("Target reminder list name (required)")]),
+                                    "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google')")]),
+                                    "tags": .object([
+                                        "type": .string("array"),
+                                        "items": .object(["type": .string("string")]),
+                                        "description": .string("Tags (stored as #hashtags)")
+                                    ])
+                                ]),
+                                "required": .array([.string("title"), .string("calendar_name")])
+                            ])
+                        ])
+                    ]),
+                    "required": .array([.string("reminders")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)
+            ),
+            Tool(
+                name: "delete_reminders_batch",
+                description: "PREFERRED: Delete multiple reminders in a single call. Use this instead of calling delete_reminder multiple times - it's faster and more reliable. Returns detailed success/failure counts.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "reminder_ids": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Array of reminder identifiers to delete")
+                        ])
+                    ]),
+                    "required": .array([.string("reminder_ids")])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+
+            // Tag Tools
+            Tool(
+                name: "list_reminder_tags",
+                description: "List all unique tags used across reminders. Tags are #hashtag text stored in reminder notes (MCP-level, not native Reminders.app tags). Returns tag names and usage counts.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional: only scan tags from this reminder list")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google')")]),
+                        "include_completed": .object(["type": .string("boolean"), "description": .string("Include completed reminders (default: false, only scans incomplete) Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: true, destructiveHint: false, openWorldHint: false)
+            ),
+
+            // Cleanup Tool
+            Tool(
+                name: "cleanup_completed_reminders",
+                description: "Delete completed reminders in a single call. Intended for periodic cleanup (e.g. daily) without needing an external scheduler. \n\nBLAST RADIUS: without calendar_name, this affects every reminder list across every connected account (iCloud, Google, Exchange, local). Use dry_run=true (default) to preview scope before deleting. \n\nThis does not record undo — use delete_reminder for individual items you may want to restore. \n\nPreview response returns only reminder_id (no titles) to avoid echoing untrusted content; pipe through list_reminders if you need full reminder details. \n\nTwo input modes: (1) FILTER — supply calendar_name/source (or neither) and the handler re-derives the reminder list on every call. Best for automations. (2) BINDING — supply reminder_ids and the handler acts on exactly those IDs. Best for interactive callers who read a preview and want the execute call to match it verbatim. When reminder_ids is supplied, filter parameters (calendar_name, calendar_source, limit) are ignored.",
+                inputSchema: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "calendar_name": .object(["type": .string("string"), "description": .string("Optional (filter mode): scope cleanup to this reminder list only. Omit to clean across all lists on all accounts. Ignored when reminder_ids is supplied.")]),
+                        "calendar_source": .object(["type": .string("string"), "description": .string("Calendar source (e.g., 'iCloud', 'Google'). Only meaningful together with calendar_name — used to disambiguate when multiple calendars share the same name. calendar_source alone (without calendar_name) is rejected because EventKit cannot scope cleanup to 'any calendar from this source'.")]),
+                        "dry_run": .object(["type": .string("boolean"), "description": .string("Preview deletion without actually deleting (default: true). Set to false to execute deletion. Must be a JSON boolean; strings and numbers are rejected. Omit or JSON null = default.")]),
+                        "limit": .object(["type": .string("integer"), "description": .string("Maximum number of reminders to process in this call (default: 1000). If more completed reminders exist, the response includes remaining so callers know to re-invoke. Use to cap blast radius on large backlogs and to avoid multi-MB responses / long-running delete loops. Ignored when reminder_ids is supplied.")]),
+                        "reminder_ids": .object([
+                            "type": .string("array"),
+                            "items": .object(["type": .string("string")]),
+                            "description": .string("Optional (binding mode): exact list of reminder identifiers to delete. When supplied, filter parameters are ignored and the handler operates on this exact list. Any ID that is no longer completed, no longer exists, or fails to delete surfaces in the response failures[] array. Typical use: caller runs dry_run=true with filters, reads preview, then runs dry_run=false with reminder_ids taken from the preview to guarantee the execute call matches what was previewed.")
+                        ])
+                    ])
+                ]),
+                annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)
+            ),
+        ]
+    }
+
+    // MARK: - Handler Registration
+
+    private func registerHandlers() async {
+        // List Tools handler
+        await server.withMethodHandler(ListTools.self) { [tools] _ in
+            ListTools.Result(tools: tools)
+        }
+
+        // Call Tool handler
+        await server.withMethodHandler(CallTool.self) { [weak self] params in
+            guard let self = self else {
+                return CallTool.Result(content: [.text("Server unavailable")], isError: true)
+            }
+            return await self.handleToolCall(name: params.name, arguments: params.arguments ?? [:])
+        }
+    }
+
+    // MARK: - Tool Call Handler
+
+    private func handleToolCall(name: String, arguments: [String: Value]) async -> CallTool.Result {
+        do {
+            let result = try await executeToolCall(name: name, arguments: arguments)
+            let content = UntrustedContentWrapper.readTools.contains(name)
+                ? UntrustedContentWrapper.wrap(result)
+                : result
+            return CallTool.Result(content: [.text(content)])
+        } catch {
+            // Outer catch (#37 spec R8). Per-batch handlers route their own
+            // catches through writeFailureLog; this catch fires only when an
+            // error escapes ALL inner handling — so a framework error here
+            // means the operator's last debug channel is stderr. Delegates to
+            // `writeFailureLog` (#72) so the #41 / R7 trusted-branch carve-out,
+            // `escapeForStderr`, and any future hardening (#73 ANSI/NUL,
+            // thread-safety) are inherited from a single site instead of
+            // duplicated here.
+            let code = EventKitErrorSanitizer.writeFailureLog(
+                handler: "handleToolCall",
+                identifier: name,
+                error: error
+            )
+            return CallTool.Result(content: [.text("Error: \(code)")], isError: true)
+        }
+    }
+
+    /// Test-only access to the private `handleToolCall` so #37 spec R8
+    /// (outer-catch dispatch) can be pinned end-to-end. Production callers
+    /// continue to invoke via the MCP `CallTool` handler registered in
+    /// `start()`.
+    func handleToolCallForTesting(name: String, arguments: [String: Value]) async -> CallTool.Result {
+        await handleToolCall(name: name, arguments: arguments)
+    }
+
+    func executeToolCall(name: String, arguments: [String: Value]) async throws -> String {
+        guard accessPolicy.allows(name) else {
+            throw ToolError.invalidParameter(accessPolicy.unavailableMessage)
+        }
+        switch name {
+        // Calendar Tools
+        case "list_calendars":
+            return try await handleListCalendars(arguments: arguments)
+        case "create_calendar":
+            return try await handleCreateCalendar(arguments: arguments)
+        case "delete_calendar":
+            return try await handleDeleteCalendar(arguments: arguments)
+        case "update_calendar":
+            return try await handleUpdateCalendar(arguments: arguments)
+
+        // Event Tools
+        case "list_events":
+            return try await handleListEvents(arguments: arguments)
+        case "create_event":
+            return try await handleCreateEvent(arguments: arguments)
+        case "update_event":
+            return try await handleUpdateEvent(arguments: arguments)
+        case "delete_event":
+            return try await handleDeleteEvent(arguments: arguments)
+
+        // Undo/Redo Tools
+        case "undo":
+            return try await handleUndo(arguments: arguments)
+        case "redo":
+            return try await handleRedo()
+        case "undo_history":
+            return try await handleUndoHistory(arguments: arguments)
+
+        // Reminder Tools
+        case "list_reminders":
+            return try await handleListReminders(arguments: arguments)
+        case "create_reminder":
+            return try await handleCreateReminder(arguments: arguments)
+        case "update_reminder":
+            return try await handleUpdateReminder(arguments: arguments)
+        case "complete_reminder":
+            return try await handleCompleteReminder(arguments: arguments)
+        case "delete_reminder":
+            return try await handleDeleteReminder(arguments: arguments)
+        case "search_reminders":
+            return try await handleSearchReminders(arguments: arguments)
+
+        // New Feature Tools
+        case "search_events":
+            return try await handleSearchEvents(arguments: arguments)
+        case "list_events_quick":
+            return try await handleListEventsQuick(arguments: arguments)
+        case "create_events_batch":
+            return try await handleCreateEventsBatch(arguments: arguments)
+        case "check_conflicts":
+            return try await handleCheckConflicts(arguments: arguments)
+        case "copy_event":
+            return try await handleCopyEvent(arguments: arguments)
+        case "move_events_batch":
+            return try await handleMoveEventsBatch(arguments: arguments)
+        case "delete_events_batch":
+            return try await handleDeleteEventsBatch(arguments: arguments)
+        case "find_duplicate_events":
+            return try await handleFindDuplicateEvents(arguments: arguments)
+        case "create_reminders_batch":
+            return try await handleCreateRemindersBatch(arguments: arguments)
+        case "delete_reminders_batch":
+            return try await handleDeleteRemindersBatch(arguments: arguments)
+        case "list_reminder_tags":
+            return try await handleListReminderTags(arguments: arguments)
+        case "cleanup_completed_reminders":
+            return try await handleCleanupCompletedReminders(arguments: arguments)
+
+        default:
+            throw ToolError.unknownTool(name)
+        }
+    }
+
+    // MARK: - Calendar Handlers
+
+    private func handleListCalendars(arguments: [String: Value]) async throws -> String {
+        var entityType: EKEntityType?
+        if let typeStr = arguments["type"]?.stringValue {
+            entityType = typeStr == "event" ? .event : typeStr == "reminder" ? .reminder : nil
+        }
+
+        let calendars = try await eventKitManager.listCalendars(for: entityType)
+        let result = calendars.map { calendar -> [String: Any] in
+            [
+                "id": calendar.calendarIdentifier,
+                "title": calendar.title,
+                "type": calendar.type.rawValue,
+                "allowsContentModifications": calendar.allowsContentModifications,
+                "isSubscribed": calendar.isSubscribed,
+                "source": calendar.source.title,
+                "source_type": sourceTypeString(calendar.source.sourceType)
+            ]
+        }
+        return try formatJSON(result)
+    }
+
+    private func handleCreateCalendar(arguments: [String: Value]) async throws -> String {
+        guard let title = arguments["title"]?.stringValue else {
+            throw ToolError.invalidParameter("title is required")
+        }
+        guard let typeStr = arguments["type"]?.stringValue else {
+            throw ToolError.invalidParameter("type is required")
+        }
+
+        let entityType: EKEntityType = typeStr == "reminder" ? .reminder : .event
+        let color = arguments["color"]?.stringValue
+
+        let result = try await eventKitManager.createCalendar(
+            title: title,
+            entityType: entityType,
+            color: color
+        )
+
+        if result.isDuplicate {
+            return try actionResult(["action": "skipped", "reason": "duplicate", "calendar": result.calendar.title, "id": result.calendar.calendarIdentifier])
+        }
+        return try actionResult(["action": "created", "calendar": result.calendar.title, "id": result.calendar.calendarIdentifier])
+    }
+
+    private func handleDeleteCalendar(arguments: [String: Value]) async throws -> String {
+        guard let id = arguments["id"]?.stringValue else {
+            throw ToolError.invalidParameter("id is required")
+        }
+        try await eventKitManager.deleteCalendar(identifier: id)
+        return try actionResult(["action": "deleted", "id": id])
+    }
+
+    // MARK: - Event Handlers
+
+    private func handleListEvents(arguments: [String: Value]) async throws -> String {
+        guard let startStr = arguments["start_date"]?.stringValue else {
+            throw ToolError.invalidParameter("start_date is required")
+        }
+        let startDate = try parseFlexibleDate(startStr)
+        guard let endStr = arguments["end_date"]?.stringValue else {
+            throw ToolError.invalidParameter("end_date is required")
+        }
+        let endDate = try parseFlexibleDate(endStr)
+
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let filterMode = arguments["filter"]?.stringValue ?? "all"
+        let sortMode = arguments["sort"]?.stringValue ?? "asc"
+        let limit = try InputValidation.requireOptionalLimit(arguments)
+        let detailLevel = try InputValidation.validateDetailLevel(arguments)
+        let displayTimezone = try InputValidation.parseDisplayTimezone(arguments)
+        let fields = try InputValidation.parseFieldsFilter(arguments)
+
+        var events = try await eventKitManager.listEvents(
+            startDate: startDate,
+            endDate: endDate,
+            calendarName: calendarName,
+            calendarSource: calendarSource
+        )
+
+        let totalInRange = events.count
+        let now = Date()
+
+        // Apply filter
+        switch filterMode {
+        case "past":
+            events = events.filter { $0.endDate < now }
+        case "future":
+            events = events.filter { $0.startDate > now }
+        case "all_day":
+            events = events.filter { $0.isAllDay }
+        default:
+            break
+        }
+
+        let totalAfterFilter = events.count
+
+        // Apply sort
+        if sortMode == "desc" {
+            events.sort { $0.startDate > $1.startDate }
+        } else {
+            events.sort { $0.startDate < $1.startDate }
+        }
+
+        // Apply limit
+        if let limit = limit, events.count > limit {
+            events = Array(events.prefix(limit))
+        }
+
+        let result = events.map { formatEventDict($0, detailLevel: detailLevel, displayTimezone: displayTimezone, fields: fields) }
+
+        var metadata: [String: Any] = [
+            "total_in_range": totalInRange,
+            "total_after_filter": totalAfterFilter,
+            "filter": filterMode,
+            "sort": sortMode
+        ]
+        if let limit = limit { metadata["limit"] = limit }
+
+        // #107: unified top-level <entity>_count semantic — pre-limit total
+        // (taken from totalAfterFilter, before any prefix truncation).
+        // Callers compute truncation via `event_count - len(events)` per
+        // search_events existing pattern.
+        var response: [String: Any] = [
+            "event_count": totalAfterFilter,
+            "events": result,
+            "metadata": metadata
+        ]
+        // F3 (#101): echo the raw user input ("UTC" stays "UTC") rather than
+        // displayTimezone.identifier (Foundation normalizes UTC to GMT).
+        if displayTimezone != nil,
+           let raw = arguments["display_timezone"]?.stringValue {
+            response["display_timezone"] = raw
+        }
+        return try formatJSON(response)
+    }
+
+    private func handleCreateEvent(arguments: [String: Value]) async throws -> String {
+        guard let title = arguments["title"]?.stringValue else {
+            throw ToolError.invalidParameter("title is required")
+        }
+        // Parse timezone first — naive datetimes (no offset) use this as default
+        let timezone = try parseTimezone(from: arguments)
+
+        guard let startStr = arguments["start_time"]?.stringValue else {
+            throw ToolError.invalidParameter("start_time is required")
+        }
+        let startDate = try parseFlexibleDate(startStr, defaultTimezone: timezone)
+        guard let endStr = arguments["end_time"]?.stringValue else {
+            throw ToolError.invalidParameter("end_time is required")
+        }
+        let endDate = try parseFlexibleDate(endStr, defaultTimezone: timezone)
+
+        let notes = arguments["notes"]?.stringValue
+        let location = arguments["location"]?.stringValue
+        let url = arguments["url"]?.stringValue
+        try InputValidation.validateEventTextInput(title: title, notes: notes, location: location, url: url)
+
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let isAllDay = try InputValidation.requireOptionalBool(arguments, key: "all_day") ?? false
+        try rejectAllDayTimezoneConflict(allDay: isAllDay, timezone: timezone)   // #190
+
+        var alarmOffsets: [Int]?
+        if let alarmsArray = arguments["alarms_minutes_offsets"]?.arrayValue {
+            alarmOffsets = try alarmsArray.enumerated().map { idx, v in
+                guard let n = v.intValue else {
+                    throw ToolError.invalidParameter("alarms_minutes_offsets[\(idx)] must be an integer")
+                }
+                return n
+            }
+        }
+
+        let recurrenceRule = try parseRecurrenceRule(from: arguments, defaultTimezone: timezone, allowsExclusions: true)
+        let structuredLocation = parseStructuredLocation(from: arguments)
+
+        let result = try await eventKitManager.createEvent(
+            title: title,
+            startDate: startDate,
+            endDate: endDate,
+            notes: notes,
+            location: location,
+            url: url,
+            calendarName: calendarName,
+            calendarSource: calendarSource,
+            isAllDay: isAllDay,
+            alarmOffsets: alarmOffsets,
+            recurrenceRule: recurrenceRule,
+            structuredLocation: structuredLocation,
+            timezone: timezone
+        )
+
+        // #182 — response contract: normalized excluded days + count. Present whenever
+        // the request carried the field (including [] and idempotent skipped retries —
+        // verify finding #12: created and skipped shapes stay congruent).
+        var payload: [String: Any]
+        if result.isDuplicate {
+            payload = ["action": "skipped", "reason": "duplicate", "title": result.event.title ?? title, "id": result.event.eventIdentifier ?? "unknown"]
+        } else {
+            payload = ["action": "created", "title": result.event.title ?? title, "id": result.event.eventIdentifier ?? "unknown"]
+        }
+        if let excluded = recurrenceRule?.excludedOccurrenceDates {
+            payload["excluded_occurrence_dates"] = excluded.map { EventKitManager.formatExclusionDay($0, timezone: timezone) }
+            payload["exclusion_count"] = excluded.count
+        }
+        return try actionResult(payload)
+    }
+
+    private func handleUpdateEvent(arguments: [String: Value]) async throws -> String {
+        guard let eventId = arguments["event_id"]?.stringValue else {
+            throw ToolError.invalidParameter("event_id is required")
+        }
+
+        // Parse timezone first — naive datetimes (no offset) use this as default
+        let timezone = try parseTimezone(from: arguments)
+
+        let title = arguments["title"]?.stringValue
+        let startDate: Date? = try arguments["start_time"]?.stringValue.map { try parseFlexibleDate($0, defaultTimezone: timezone) }
+        let endDate: Date? = try arguments["end_time"]?.stringValue.map { try parseFlexibleDate($0, defaultTimezone: timezone) }
+        let notes = arguments["notes"]?.stringValue
+        let location = arguments["location"]?.stringValue
+        let url = arguments["url"]?.stringValue
+        try InputValidation.validateEventTextInput(title: title, notes: notes, location: location, url: url)
+
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let isAllDay = try InputValidation.requireOptionalBool(arguments, key: "all_day")
+        try rejectAllDayTimezoneConflict(allDay: isAllDay ?? false, timezone: timezone)   // #190 — same-request pairing
+        let occurrenceDate: Date? = try arguments["occurrence_date"]?.stringValue.map { try parseFlexibleDate($0, defaultTimezone: timezone) }
+
+        let spanStr = arguments["span"]?.stringValue ?? "this"
+        let span: EKSpan
+        switch spanStr {
+        case "future": span = .futureEvents
+        case "all": span = .futureEvents  // "all" on update = modify entire series from master
+        default: span = .thisEvent
+        }
+
+        var alarmOffsets: [Int]?
+        if let alarmsArray = arguments["alarms_minutes_offsets"]?.arrayValue {
+            alarmOffsets = try alarmsArray.enumerated().map { idx, v in
+                guard let n = v.intValue else {
+                    throw ToolError.invalidParameter("alarms_minutes_offsets[\(idx)] must be an integer")
+                }
+                return n
+            }
+        }
+
+        let recurrenceRule = try parseRecurrenceRule(from: arguments, defaultTimezone: timezone)
+        let clearRecurrence = try InputValidation.requireOptionalBool(arguments, key: "clear_recurrence") ?? false
+        let structuredLocation = parseStructuredLocation(from: arguments)
+        let clearTimezone = try InputValidation.requireOptionalBool(arguments, key: "clear_timezone") ?? false
+        if clearTimezone && timezone != nil {
+            throw ToolError.invalidParameter("Cannot specify both timezone and clear_timezone")
+        }
+
+        let event = try await eventKitManager.updateEvent(
+            identifier: eventId,
+            title: title,
+            startDate: startDate,
+            endDate: endDate,
+            notes: notes,
+            location: location,
+            url: url,
+            calendarName: calendarName,
+            calendarSource: calendarSource,
+            isAllDay: isAllDay,
+            alarmOffsets: alarmOffsets,
+            recurrenceRule: recurrenceRule,
+            clearRecurrence: clearRecurrence,
+            structuredLocation: structuredLocation,
+            span: span,
+            occurrenceDate: occurrenceDate,
+            applyToAll: spanStr == "all",
+            timezone: timezone,
+            clearTimezone: clearTimezone
+        )
+
+        return try actionResult(["action": "updated", "title": event.title ?? "", "id": eventId])
+    }
+
+    private func handleDeleteEvent(arguments: [String: Value]) async throws -> String {
+        guard let eventId = arguments["event_id"]?.stringValue else {
+            throw ToolError.invalidParameter("event_id is required")
+        }
+
+        // Use the event's own timezone for occurrence_date parsing to match findOccurrence's day boundary
+        let eventTz = await eventKitManager.getEventTimezone(identifier: eventId)
+        let spanStr = arguments["span"]?.stringValue ?? "this"
+        let occurrenceDate: Date? = try arguments["occurrence_date"]?.stringValue.map { try parseFlexibleDate($0, defaultTimezone: eventTz) }
+
+        if spanStr == "all" {
+            try await eventKitManager.deleteEventSeries(identifier: eventId)
+            return try actionResult(["action": "deleted", "id": eventId, "span": "all"])
+        }
+
+        let span: EKSpan = spanStr == "future" ? .futureEvents : .thisEvent
+        try await eventKitManager.deleteEvent(identifier: eventId, span: span, occurrenceDate: occurrenceDate)
+        return try actionResult(["action": "deleted", "id": eventId, "span": spanStr])
+    }
+
+    // MARK: - Undo/Redo Handlers
+
+    private func handleUndo(arguments: [String: Value]) async throws -> String {
+        if let value = arguments["discard_id"] {
+            guard let text = value.stringValue, let id = UUID(uuidString: text) else {
+                throw ToolError.invalidParameter("discard_id must be a nonempty UUID string from undo_history")
+            }
+            let result = try await undoManager.discardUndo(expectedID: id)
+            return try actionResult(["action": "discarded_undo", "success": true,
+                                     "id": result.id, "description": result.description,
+                                     "undo_available": result.undoCount, "redo_available": result.redoCount])
+        }
+        guard let record = try await undoManager.beginUndo() else {
+            return try actionResult(["action": "undo", "success": false, "message": "Nothing to undo"])
+        }
+        // #191 — catch scope covers ONLY the execution (R2 fix): a response-
+        // serialization failure after a SUCCESSFUL undo must not restore the
+        // record (the operation really was undone). The active history record prevents
+        // another undo/redo or explicit discard while execution is suspended.
+        let message: String
+        do {
+            message = try await eventKitManager.executeUndo(record.operation)
+        } catch {
+            switch UndoFailureDisposition.of(error) {
+            case .restore:
+                // A failed undo must not consume the entry: put it back so the user
+                // can fix the environment and retry (previously the record was lost
+                // and a retry undid the WRONG, older operation).
+                await undoManager.restoreFailedUndo(record)
+            case .discard:
+                // Permanent: re-appending would jam every older entry behind an
+                // always-failing head (verify round 1 on PR #195, row 1).
+                await undoManager.discardFailedUndo(record)
+            }
+            throw error
+        }
+        await undoManager.finishHistoryOperation(record)
+        return try actionResult(["action": "undo", "success": true, "message": message])
+    }
+
+    private func handleRedo() async throws -> String {
+        guard let record = try await undoManager.beginRedo() else {
+            return try actionResult(["action": "redo", "success": false, "message": "Nothing to redo"])
+        }
+        // #191 — same catch-scope discipline as handleUndo (execution only).
+        let message: String
+        do {
+            message = try await eventKitManager.executeRedo(record.operation)
+        } catch {
+            switch UndoFailureDisposition.of(error) {
+            case .restore: await undoManager.restoreFailedRedo(record)
+            case .discard: await undoManager.discardFailedRedo(record)
+            }
+            throw error
+        }
+        await undoManager.finishHistoryOperation(record)
+        return try actionResult(["action": "redo", "success": true, "message": message])
+    }
+
+    private func handleUndoHistory(arguments: [String: Value]) async throws -> String {
+        let limit = try InputValidation.requireOptionalLimit(arguments) ?? 10
+        let snapshot = await undoManager.historySnapshot()
+        let history = snapshot.entries
+        let undoCount = snapshot.undoCount
+        let redoCount = snapshot.redoCount
+
+        let dateFormatter = DateFormatter()
+        dateFormatter.dateFormat = "HH:mm:ss"
+
+        let entries = history.prefix(limit).map { entry -> [String: Any] in
+            [
+                "index": entry.index,
+                "id": entry.id,
+                "description": entry.description,
+                "time": dateFormatter.string(from: entry.timestamp)
+            ]
+        }
+
+        let response: [String: Any] = [
+            "undo_available": undoCount,
+            "redo_available": redoCount,
+            "history": entries
+        ]
+        return try formatJSON(response)
+    }
+
+    // MARK: - Reminder Handlers
+
+    private func handleListReminders(arguments: [String: Value]) async throws -> String {
+        let filterMode = arguments["filter"]?.stringValue
+        let sortMode = arguments["sort"]?.stringValue ?? "due_date"
+        let limit = try InputValidation.requireOptionalLimit(arguments)
+        // #29: enforce scope invariant consistent with cleanup_completed_reminders.
+        // listReminders silently discards calendar_source when calendar_name is
+        // nil — read-only so not destructive, but the API asymmetry is confusing
+        // (users who learn from cleanup_completed_reminders that source-alone is
+        // rejected reasonably expect the same here).
+        let calendarName = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_name")
+        let calendarSource = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_source")
+        try ReminderCleanup.rejectSourceWithoutName(name: calendarName, source: calendarSource)
+
+        // The type contract on `completed` is unconditional (BREAKING, see
+        // CHANGELOG); validate it before deciding whether `filter` overrides it.
+        let legacyCompleted = try InputValidation.requireOptionalBool(arguments, key: "completed")
+        // Determine completion filter: 'filter' parameter takes priority over legacy 'completed'
+        let completed: Bool?
+        if let filterMode = filterMode {
+            switch filterMode {
+            case "completed": completed = true
+            case "incomplete", "overdue": completed = false
+            default: completed = nil  // "all"
+            }
+        } else {
+            completed = legacyCompleted
+        }
+
+        let page = try await reminderReadSource.listReminderPage(
+            completed: completed, calendarName: calendarName, calendarSource: calendarSource,
+            query: ReminderPageQuery(overdueOnly: filterMode == "overdue", sort: sortMode, limit: limit))
+        let now = page.referenceDate
+        let reminders = page.reminders
+        let totalFetched = page.totalFetched
+        let totalAfterFilter = page.totalAfterFilter
+
+        let result = reminders.map { [self] reminder -> [String: Any] in
+            let (cleanNotes, tags) = extractTags(from: reminder.notes)
+            var dict: [String: Any] = [
+                "id": reminder.calendarItemIdentifier,
+                "title": reminder.title ?? "",
+                "is_completed": reminder.isCompleted,
+                "priority": reminder.priority,
+                "calendar": reminder.calendar.title,
+                "timezone": TimeZone.current.identifier
+            ]
+            if let notes = cleanNotes { dict["notes"] = notes }
+            if !tags.isEmpty { dict["tags"] = tags }
+            if let dueDate = safeDateFromComponents(reminder.dueDateComponents) {
+                dict["due_date"] = dateFormatter.string(from: dueDate)
+                dict["due_date_local"] = localDateFormatter.string(from: dueDate)
+                dict["is_overdue"] = !reminder.isCompleted && dueDate < now
+            }
+            if let completionDate = reminder.completionDate {
+                dict["completion_date"] = dateFormatter.string(from: completionDate)
+                dict["completion_date_local"] = localDateFormatter.string(from: completionDate)
+            }
+            if let creationDate = reminder.creationDate {
+                dict["creation_date"] = dateFormatter.string(from: creationDate)
+                dict["creation_date_local"] = localDateFormatter.string(from: creationDate)
+            }
+            if let trigger = reminder.locationTrigger { dict["location_trigger"] = trigger.dictionary }
+            dict.merge(reminder.recurrenceMetadata) { _, new in new }
+            return dict
+        }
+
+        var metadata: [String: Any] = [
+            "total_fetched": totalFetched,
+            "total_after_filter": totalAfterFilter,
+            "filter": filterMode ?? "all",
+            "sort": sortMode
+        ]
+        if let limit = limit { metadata["limit"] = limit }
+
+        // #107: unified top-level <entity>_count semantic — pre-limit total.
+        let response: [String: Any] = [
+            "reminder_count": totalAfterFilter,
+            "reminders": result,
+            "metadata": metadata
+        ]
+        return try formatJSON(response)
+    }
+
+    private func handleCreateReminder(arguments: [String: Value]) async throws -> String {
+        guard let title = arguments["title"]?.stringValue else {
+            throw ToolError.invalidParameter("title is required")
+        }
+
+        let userNotes = arguments["notes"]?.stringValue
+        try InputValidation.validateReminderTextInput(title: title, notes: userNotes)
+
+        let tags = arguments["tags"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+        let notes = buildNotesWithTags(notes: userNotes, tags: tags)
+
+        let dueDate: Date? = try arguments["due_date"]?.stringValue.map { try parseFlexibleDate($0) }
+        let priority = try InputValidation.requireIntIfPresent(arguments, key: "priority", default: 0)
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+
+        let recurrenceRule = try parseRecurrenceRule(from: arguments)
+        let locationTrigger = try parseLocationTrigger(from: arguments)
+
+        let result = try await reminderWriteSource.createReminder(ReminderCreateRequest(
+            title: title,
+            notes: notes,
+            dueDate: dueDate,
+            priority: priority,
+            calendarName: calendarName,
+            calendarSource: calendarSource,
+            recurrenceRule: recurrenceRule,
+            locationTrigger: locationTrigger
+        ))
+
+        if result.isDuplicate {
+            return try actionResult(["action": "skipped", "reason": "duplicate", "title": result.reminder.title ?? title, "id": result.reminder.calendarItemIdentifier])
+        }
+        var fields: [String: Any] = ["action": "created", "title": result.reminder.title ?? title, "id": result.reminder.calendarItemIdentifier]
+        if !tags.isEmpty {
+            fields["tags"] = tags
+        }
+        return try actionResult(fields)
+    }
+
+    private func handleUpdateReminder(arguments: [String: Value]) async throws -> String {
+        guard let reminderId = arguments["reminder_id"]?.stringValue else {
+            throw ToolError.invalidParameter("reminder_id is required")
+        }
+
+        let title = arguments["title"]?.stringValue
+        let userNotes = arguments["notes"]?.stringValue
+        try InputValidation.validateReminderTextInput(title: title, notes: userNotes)
+
+        let newTags = arguments["tags"]?.arrayValue?.compactMap { $0.stringValue }
+        let clearTags = try InputValidation.requireOptionalBool(arguments, key: "clear_tags") ?? false
+        let dueDate: Date? = try arguments["due_date"]?.stringValue.map { try parseFlexibleDate($0) }
+        let clearDueDate = try InputValidation.requireOptionalBool(arguments, key: "clear_due_date") ?? false
+        if clearDueDate && dueDate != nil {
+            throw ToolError.invalidParameter("Cannot specify both due_date and clear_due_date")
+        }
+        let priority = arguments["priority"]?.intValue
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+
+        let locationTrigger = try parseLocationTrigger(from: arguments)
+        let clearLocationTrigger = try InputValidation.requireOptionalBool(arguments, key: "clear_location_trigger") ?? false
+
+        // Determine final notes:
+        // If user provides notes, use their notes as the base (replacing existing notes content)
+        // If user provides tags or clear_tags, merge tags with existing or new notes
+        var finalNotes: String? = nil
+        let hasNotesChange = userNotes != nil
+        let hasTagChange = newTags != nil || clearTags
+
+        if hasNotesChange || hasTagChange {
+            // Need to read existing reminder to get current notes for tag merging
+            let existingReminder = try await reminderWriteSource.getReminder(identifier: reminderId)
+            let baseNotes: String?
+            if hasNotesChange {
+                // User is replacing notes content; use their new notes as base
+                baseNotes = userNotes
+            } else {
+                // Keep existing notes content (without old tags)
+                let (cleanExisting, _) = extractTags(from: existingReminder.notes)
+                baseNotes = cleanExisting
+            }
+
+            if clearTags {
+                finalNotes = baseNotes
+            } else if let tags = newTags {
+                finalNotes = buildNotesWithTags(notes: baseNotes, tags: tags)
+            } else if hasNotesChange {
+                // User changed notes but not tags — preserve existing tags
+                let (_, existingTags) = extractTags(from: existingReminder.notes)
+                finalNotes = buildNotesWithTags(notes: baseNotes, tags: existingTags)
+            }
+        }
+
+        let reminder = try await reminderWriteSource.updateReminder(ReminderUpdateRequest(
+            identifier: reminderId,
+            title: title,
+            notes: finalNotes,
+            dueDate: dueDate,
+            priority: priority,
+            calendarName: calendarName,
+            calendarSource: calendarSource,
+            locationTrigger: locationTrigger,
+            clearLocationTrigger: clearLocationTrigger,
+            clearDueDate: clearDueDate
+        ))
+
+        return try actionResult(["action": "updated", "title": reminder.title ?? "", "id": reminderId])
+    }
+
+    private func handleCompleteReminder(arguments: [String: Value]) async throws -> String {
+        guard let reminderId = arguments["reminder_id"]?.stringValue else {
+            throw ToolError.invalidParameter("reminder_id is required")
+        }
+        // BREAKING (see CHANGELOG): a non-boolean `completed` is rejected before
+        // any write. Omitted or JSON null still means complete.
+        let completed = try InputValidation.requireOptionalBool(arguments, key: "completed") ?? true
+        let result = try await reminderCompletionSource.completeReminder(identifier: reminderId, completed: completed)
+        return try actionResult(result.dictionary)
+    }
+
+    private func handleDeleteReminder(arguments: [String: Value]) async throws -> String {
+        guard let reminderId = arguments["reminder_id"]?.stringValue else {
+            throw ToolError.invalidParameter("reminder_id is required")
+        }
+
+        try await eventKitManager.deleteReminder(identifier: reminderId)
+        return try actionResult(["action": "deleted", "id": reminderId])
+    }
+
+    private func handleUpdateCalendar(arguments: [String: Value]) async throws -> String {
+        guard let id = arguments["id"]?.stringValue else {
+            throw ToolError.invalidParameter("id is required")
+        }
+
+        let title = arguments["title"]?.stringValue
+        let color = arguments["color"]?.stringValue
+
+        if title == nil && color == nil {
+            throw ToolError.invalidParameter("At least one of 'title' or 'color' must be provided")
+        }
+
+        let calendar = try await eventKitManager.updateCalendar(
+            identifier: id,
+            title: title,
+            color: color
+        )
+
+        return try actionResult(["action": "updated", "calendar": calendar.title, "id": calendar.calendarIdentifier])
+    }
+
+    private func handleSearchReminders(arguments: [String: Value]) async throws -> String {
+        var keywords: [String] = []
+
+        if let keywordsArray = arguments["keywords"]?.arrayValue {
+            keywords = keywordsArray.compactMap { $0.stringValue }
+        } else if let keyword = arguments["keyword"]?.stringValue {
+            keywords = [keyword]
+        }
+
+        let tagFilter = arguments["tag"]?.stringValue
+
+        if keywords.isEmpty && tagFilter == nil {
+            throw ToolError.invalidParameter("Either 'keyword', 'keywords', or 'tag' is required")
+        }
+
+        let matchMode = arguments["match_mode"]?.stringValue ?? "any"
+        // #29 extension: handleSearchReminders had the same silent-widen bug
+        // as handleListReminders / handleListReminderTags — searchReminders
+        // primitive only resolves calendars when calendarName is non-nil, so
+        // calendar_source alone was silently widening the search to all lists.
+        // Apply the same ReminderCleanup guards for API consistency.
+        let calendarName = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_name")
+        let calendarSource = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_source")
+        try ReminderCleanup.rejectSourceWithoutName(name: calendarName, source: calendarSource)
+        let completed = try InputValidation.requireOptionalBool(arguments, key: "completed")
+        // #107 B1: add limit parameter to align search_reminders with search_events.
+        // Uses requireOptionalLimit (cap=10000) — same defense-in-depth as search_events.
+        let limit = try InputValidation.requireOptionalLimit(arguments)
+
+        let page = try await reminderReadSource.searchReminderPage(
+            keywords: keywords, matchMode: matchMode, calendarName: calendarName,
+            calendarSource: calendarSource, completed: completed,
+            query: ReminderPageQuery(tag: tagFilter, limit: limit))
+        let reminders = page.reminders
+        let totalCount = page.totalAfterFilter
+
+        let result = reminders.map { [self] reminder -> [String: Any] in
+            let (cleanNotes, tags) = extractTags(from: reminder.notes)
+            var dict: [String: Any] = [
+                "id": reminder.calendarItemIdentifier,
+                "title": reminder.title ?? "",
+                "is_completed": reminder.isCompleted,
+                "priority": reminder.priority,
+                "calendar": reminder.calendar.title,
+                "timezone": TimeZone.current.identifier
+            ]
+            if let notes = cleanNotes { dict["notes"] = notes }
+            if !tags.isEmpty { dict["tags"] = tags }
+            if let dueDate = safeDateFromComponents(reminder.dueDateComponents) {
+                dict["due_date"] = dateFormatter.string(from: dueDate)
+                dict["due_date_local"] = localDateFormatter.string(from: dueDate)
+            }
+            if let completionDate = reminder.completionDate {
+                dict["completion_date"] = dateFormatter.string(from: completionDate)
+                dict["completion_date_local"] = localDateFormatter.string(from: completionDate)
+            }
+            if let trigger = reminder.locationTrigger { dict["location_trigger"] = trigger.dictionary }
+            dict.merge(reminder.recurrenceMetadata) { _, new in new }
+            return dict
+        }
+
+        var response: [String: Any] = [
+            "match_mode": matchMode,
+            "reminder_count": totalCount,
+            "reminders": result
+        ]
+        if !keywords.isEmpty { response["keywords"] = keywords }
+        if let tagFilter = tagFilter { response["tag_filter"] = tagFilter }
+        // #107: echo back limit when caller specified one (mirror search_events L2211).
+        if let limit = limit { response["limit"] = limit }
+        return try formatJSON(response)
+    }
+
+    private func handleCreateRemindersBatch(arguments: [String: Value]) async throws -> String {
+        guard let remindersArray = arguments["reminders"]?.arrayValue else {
+            throw ToolError.invalidParameter("reminders array is required")
+        }
+
+        var results: [[String: Any]] = []
+
+        for (index, reminderValue) in remindersArray.enumerated() {
+            guard let reminderDict = reminderValue.objectValue else {
+                results.append(["index": index, "success": false, "error": "Invalid reminder format"])
+                continue
+            }
+
+            guard let title = reminderDict["title"]?.stringValue else {
+                results.append(["index": index, "success": false, "error": "title is required"])
+                continue
+            }
+
+            do {
+                let batchUserNotes = reminderDict["notes"]?.stringValue
+                try InputValidation.validateReminderTextInput(title: title, notes: batchUserNotes)
+
+                let batchDueDate: Date? = try reminderDict["due_date"]?.stringValue.map { try parseFlexibleDate($0) }
+                let batchTags = reminderDict["tags"]?.arrayValue?.compactMap { $0.stringValue } ?? []
+                let batchNotes = buildNotesWithTags(notes: batchUserNotes, tags: batchTags)
+                let result = try await reminderWriteSource.createReminder(ReminderCreateRequest(
+                    title: title,
+                    notes: batchNotes,
+                    dueDate: batchDueDate,
+                    priority: try InputValidation.requireIntIfPresent(reminderDict, key: "priority", default: 0),
+                    calendarName: reminderDict["calendar_name"]?.stringValue,
+                    calendarSource: reminderDict["calendar_source"]?.stringValue
+                ))
+                var entry: [String: Any] = [
+                    "index": index,
+                    "success": true,
+                    "reminder_id": result.reminder.calendarItemIdentifier,
+                    "title": result.reminder.title ?? title
+                ]
+                if result.isDuplicate {
+                    entry["skipped"] = true
+                }
+                results.append(entry)
+            } catch {
+                results.append([
+                    "index": index,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "createRemindersBatch",
+                        identifier: "\(index)",
+                        error: error
+                    )
+                ])
+            }
+        }
+
+        let successCount = results.filter { ($0["success"] as? Bool) == true && ($0["skipped"] as? Bool) != true }.count
+        let skippedCount = results.filter { ($0["skipped"] as? Bool) == true }.count
+        let failedCount = remindersArray.count - successCount - skippedCount
+        var response: [String: Any] = [
+            "total": remindersArray.count,
+            "succeeded": successCount,
+            "failed": failedCount,
+            "results": results
+        ]
+        if skippedCount > 0 {
+            response["skipped"] = skippedCount
+        }
+        return try formatJSON(response)
+    }
+
+    private func handleDeleteRemindersBatch(arguments: [String: Value]) async throws -> String {
+        guard let reminderIdsArray = arguments["reminder_ids"]?.arrayValue else {
+            throw ToolError.invalidParameter("reminder_ids array is required")
+        }
+
+        let reminderIds = reminderIdsArray.compactMap { $0.stringValue }
+        if reminderIds.isEmpty {
+            throw ToolError.invalidParameter("reminder_ids must contain at least one reminder ID")
+        }
+
+        let result = try await eventKitManager.deleteRemindersBatch(identifiers: reminderIds)
+
+        var response: [String: Any] = [
+            "total": reminderIds.count,
+            "succeeded": result.successCount,
+            "failed": result.failedCount
+        ]
+
+        if !result.failures.isEmpty {
+            response["failures"] = result.failures.map { failure -> [String: String] in
+                ["reminder_id": failure.identifier, "error": failure.error]
+            }
+        }
+
+        return try formatJSON(response)
+    }
+
+    // MARK: - Tag Handlers
+
+    private func handleListReminderTags(arguments: [String: Value]) async throws -> String {
+        // #29: same scope-invariant enforcement as handleListReminders — see there for rationale.
+        let calendarName = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_name")
+        let calendarSource = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_source")
+        try ReminderCleanup.rejectSourceWithoutName(name: calendarName, source: calendarSource)
+        let includeCompleted = try InputValidation.requireOptionalBool(arguments, key: "include_completed") ?? false
+
+        let completed: Bool? = includeCompleted ? nil : false
+
+        // #203: through the read seam, like list_reminders / search_reminders —
+        // value copies made inside the manager actor; no raw EKReminder escapes.
+        let reminders = try await reminderReadSource.listReminderSnapshots(
+            completed: completed,
+            calendarName: calendarName,
+            calendarSource: calendarSource
+        )
+
+        // Collect all tags with counts
+        var tagCounts: [String: Int] = [:]
+        for reminder in reminders {
+            let (_, tags) = extractTags(from: reminder.notes)
+            for tag in tags {
+                tagCounts[tag, default: 0] += 1
+            }
+        }
+
+        // Sort by count (descending), then alphabetically
+        let sortedTags = tagCounts.sorted { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value > rhs.value }
+            return lhs.key < rhs.key
+        }
+
+        let tagList = sortedTags.map { ["tag": $0.key, "count": $0.value] as [String: Any] }
+
+        let response: [String: Any] = [
+            "total_tags": tagCounts.count,
+            "total_reminders_scanned": reminders.count,
+            "include_completed": includeCompleted,
+            "tags": tagList
+        ]
+        return try formatJSON(response)
+    }
+
+    private func handleCleanupCompletedReminders(arguments: [String: Value]) async throws -> String {
+        let dryRun = try InputValidation.requireOptionalBool(arguments, key: "dry_run") ?? true
+
+        // #28 binding mode: caller supplied exact reminder_ids. Skip the
+        // list/dedupe/slice pipeline entirely — we act on the caller's list
+        // verbatim (still deduped for math-consistency with R2-F2). Filter
+        // parameters are ignored in this mode per tool description.
+        let uniqueIdentifiers: [String]
+        let total: Int
+        let limit: Int
+        let mode: String
+        if let raw = arguments["reminder_ids"] {
+            guard let array = raw.arrayValue else {
+                throw ToolError.invalidParameter("reminder_ids must be an array of strings")
+            }
+            var seen = Set<String>()
+            var parsed: [String] = []
+            for (idx, v) in array.enumerated() {
+                guard let s = v.stringValue else {
+                    throw ToolError.invalidParameter("reminder_ids[\(idx)] must be a string")
+                }
+                guard !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw ToolError.invalidParameter("reminder_ids[\(idx)] must not be empty")
+                }
+                if seen.insert(s).inserted { parsed.append(s) }
+            }
+            uniqueIdentifiers = parsed
+            total = parsed.count
+            limit = parsed.count
+            mode = "binding"
+        } else {
+            // Filter mode — original flow.
+            //
+            // R2-F1: parse filter keys with strict type checking BEFORE any
+            // other work. `Value.stringValue` returns nil for non-.string
+            // cases, so a naive `.stringValue` coercion on
+            // `{"calendar_source": 123}` would silently set calendarSource=nil
+            // and slip past the F1 guard — widening a destructive tool to all
+            // accounts. Reject malformed types at the boundary.
+            let calendarName = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_name")
+            let calendarSource = try ReminderCleanup.requireStringIfPresent(arguments, key: "calendar_source")
+            let parsedLimit = try InputValidation.requireIntIfPresent(arguments, key: "limit", default: 1000)
+
+            // F1: reject calendar_source without (non-empty) calendar_name.
+            // R2-F3 strengthened this to reject empty/whitespace names.
+            try ReminderCleanup.rejectSourceWithoutName(name: calendarName, source: calendarSource)
+            guard parsedLimit > 0 else {
+                throw ToolError.invalidParameter("limit must be greater than zero")
+            }
+
+            // #31: dispatched through the injected `reminderCleanupSource`
+            // (protocol-typed) rather than `eventKitManager` (concrete)
+            // so tests can substitute a fake. `listCompletedReminderIdentifiers`
+            // projects [EKReminder] → [String] so the fake doesn't have to
+            // fabricate EKReminder instances.
+            let completedIdentifiers = try await reminderCleanupSource.listCompletedReminderIdentifiers(
+                calendarName: calendarName,
+                calendarSource: calendarSource
+            )
+
+            // F2 dedupe.
+            uniqueIdentifiers = Array(Set(completedIdentifiers))
+            total = uniqueIdentifiers.count
+            limit = parsedLimit
+            mode = "filter"
+        }
+
+        // F4 limit cap. Order is non-deterministic after Set round-trip —
+        // intentional for filter mode (caller re-invokes to drain). In
+        // binding mode limit == total so prefix is a no-op.
+        let identifiers = Array(uniqueIdentifiers.prefix(limit))
+        let remaining = max(0, uniqueIdentifiers.count - identifiers.count)
+
+        if dryRun {
+            // F3: only return reminder_id. Titles and calendar names are
+            // attacker-controllable and handler is excluded from
+            // UntrustedContentWrapper.readTools. Callers needing titles pipe
+            // through list_reminders (wrapped).
+            let preview: [[String: Any]] = identifiers.map { ["reminder_id": $0] }
+            var response: [String: Any] = [
+                "dry_run": true,
+                "mode": mode,
+                "total": total,
+                "reminders_to_delete": preview,
+                "remaining": remaining,
+                "message": total == 0
+                    ? (mode == "binding" ? "reminder_ids was empty." : "No completed reminders match the filter.")
+                    : (remaining > 0
+                        ? "Previewing first \(identifiers.count) of \(total). Re-invoke to see the rest, or set dry_run=false to delete this batch."
+                        : (mode == "binding"
+                            ? "Set dry_run=false to delete these \(total) reminders."
+                            : "Set dry_run=false to execute deletion."))
+            ]
+            response["deleted_count"] = 0
+            response["deleted_ids"] = [] as [String]
+            response["failures"] = [] as [[String: String]]
+            return try formatJSON(response)
+        }
+
+        if identifiers.isEmpty {
+            let response: [String: Any] = [
+                "dry_run": false,
+                "mode": mode,
+                "total": 0,
+                "deleted_count": 0,
+                "deleted_ids": [] as [String],
+                "failures": [] as [[String: String]],
+                "remaining": 0,
+                "message": mode == "binding" ? "reminder_ids was empty." : "No completed reminders matched."
+            ]
+            return try formatJSON(response)
+        }
+
+        // #28 F1: in binding mode, enforce the "only completed" invariant the
+        // tool schema promises. Filter mode always starts from
+        // listReminders(completed: true) so every candidate is already
+        // completed when we dispatch; no need to re-check there.
+        // #31: dispatched via `reminderCleanupSource` (protocol-typed) for
+        // testability.
+        let onlyCompleted = (mode == "binding")
+        let result = try await reminderCleanupSource.deleteRemindersBatch(
+            identifiers: identifiers,
+            onlyCompleted: onlyCompleted
+        )
+        let failedSet = Set(result.failures.map { $0.identifier })
+        let deletedIds = identifiers.filter { !failedSet.contains($0) }
+        let failures: [[String: String]] = result.failures.map { ["reminder_id": $0.identifier, "error": $0.error] }
+
+        let response: [String: Any] = [
+            "dry_run": false,
+            "mode": mode,
+            "total": total,
+            "deleted_count": result.successCount,
+            "deleted_ids": deletedIds,
+            "failures": failures,
+            "remaining": remaining
+        ]
+        return try formatJSON(response)
+    }
+
+    // MARK: - New Feature Handlers
+
+    /// Feature 2: Search events by keyword(s)
+    private func handleSearchEvents(arguments: [String: Value]) async throws -> String {
+        // Support both single keyword and multiple keywords
+        var keywords: [String] = []
+
+        if let keywordsArray = arguments["keywords"]?.arrayValue {
+            keywords = keywordsArray.compactMap { $0.stringValue }
+        } else if let keyword = arguments["keyword"]?.stringValue {
+            keywords = [keyword]
+        }
+
+        if keywords.isEmpty {
+            throw ToolError.invalidParameter("Either 'keyword' or 'keywords' is required")
+        }
+
+        let matchMode = arguments["match_mode"]?.stringValue ?? "any"
+        let userStartDate: Date? = try arguments["start_date"]?.stringValue.map { try parseFlexibleDate($0) }
+        let userEndDate: Date? = try arguments["end_date"]?.stringValue.map { try parseFlexibleDate($0) }
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let limit = try InputValidation.requireOptionalLimit(arguments)
+        let detailLevel = try InputValidation.validateDetailLevel(arguments)
+        let displayTimezone = try InputValidation.parseDisplayTimezone(arguments)
+        let fields = try InputValidation.parseFieldsFilter(arguments)
+
+        // Compute effective search range (same defaults as EventKitManager)
+        let now = Date()
+        let effectiveStart = userStartDate ?? Calendar.current.date(byAdding: .year, value: -2, to: now)!
+        let effectiveEnd = userEndDate ?? Calendar.current.date(byAdding: .year, value: 2, to: now)!
+
+        var events = try await eventKitManager.searchEvents(
+            keywords: keywords,
+            matchMode: matchMode,
+            startDate: effectiveStart,
+            endDate: effectiveEnd,
+            calendarName: calendarName,
+            calendarSource: calendarSource
+        )
+
+        // Apply limit
+        let totalCount = events.count
+        if let limit = limit, events.count > limit {
+            events = Array(events.prefix(limit))
+        }
+
+        let result = events.map { formatEventDict($0, detailLevel: detailLevel, displayTimezone: displayTimezone, fields: fields) }
+
+        var response: [String: Any] = [
+            "keywords": keywords,
+            "match_mode": matchMode,
+            "event_count": totalCount,
+            "searched_range": [
+                "start": dateFormatter.string(from: effectiveStart),
+                "start_local": formatLocal(effectiveStart, in: displayTimezone),
+                "end": dateFormatter.string(from: effectiveEnd),
+                "end_local": formatLocal(effectiveEnd, in: displayTimezone),
+                "is_default_range": userStartDate == nil || userEndDate == nil
+            ] as [String: Any],
+            "events": result
+        ]
+        if let limit = limit { response["limit"] = limit }
+        // F3 (#101): echo the raw user input ("UTC" stays "UTC") rather than
+        // displayTimezone.identifier (Foundation normalizes UTC to GMT).
+        if displayTimezone != nil,
+           let raw = arguments["display_timezone"]?.stringValue {
+            response["display_timezone"] = raw
+        }
+        return try formatJSON(response)
+    }
+
+    /// Feature 3: List events with quick time range
+    private func handleListEventsQuick(arguments: [String: Value]) async throws -> String {
+        guard let range = arguments["range"]?.stringValue else {
+            throw ToolError.invalidParameter("range is required")
+        }
+
+        let weekStartsOn = arguments["week_starts_on"]?.stringValue ?? "system"
+        let (startDate, endDate, effectiveWeekStart) = getDateRange(for: range, weekStartsOn: weekStartsOn)
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let limit = try InputValidation.requireOptionalLimit(arguments)
+        let detailLevel = try InputValidation.validateDetailLevel(arguments)
+        let displayTimezone = try InputValidation.parseDisplayTimezone(arguments)
+        let fields = try InputValidation.parseFieldsFilter(arguments)
+
+        var events = try await eventKitManager.listEvents(
+            startDate: startDate,
+            endDate: endDate,
+            calendarName: calendarName,
+            calendarSource: calendarSource
+        )
+
+        // Apply limit
+        let totalCount = events.count
+        if let limit = limit, events.count > limit {
+            events = Array(events.prefix(limit))
+        }
+
+        let result = events.map { formatEventDict($0, detailLevel: detailLevel, displayTimezone: displayTimezone, fields: fields) }
+
+        // Include the computed date range in response.
+        //
+        // M4: envelope `timezone` field echoes display_timezone when set
+        // — `*_local` fields are rendered in *that* zone, not system tz, so
+        // the envelope must agree. Pure helper to keep choice unit-testable.
+        var response: [String: Any] = [
+            "range": range,
+            "start_date": dateFormatter.string(from: startDate),
+            "start_date_local": formatLocal(startDate, in: displayTimezone),
+            "end_date": dateFormatter.string(from: endDate),
+            "end_date_local": formatLocal(endDate, in: displayTimezone),
+            "timezone": InputValidation.envelopeTimezoneIdentifier(
+                requestedDisplayTimezone: displayTimezone != nil ? arguments["display_timezone"]?.stringValue : nil
+            ),
+            "event_count": totalCount,
+            "events": result
+        ]
+        // Include week_starts_on info for this_week/next_week ranges
+        if range == "this_week" || range == "next_week" {
+            response["week_starts_on"] = effectiveWeekStart
+        }
+        if let limit = limit { response["limit"] = limit }
+        // F3 (#101): echo the raw user input ("UTC" stays "UTC") rather than
+        // displayTimezone.identifier (Foundation normalizes UTC to GMT).
+        if displayTimezone != nil,
+           let raw = arguments["display_timezone"]?.stringValue {
+            response["display_timezone"] = raw
+        }
+        return try formatJSON(response)
+    }
+
+    /// Feature 4: Create multiple events at once
+    private func handleCreateEventsBatch(arguments: [String: Value]) async throws -> String {
+        guard let eventsArray = arguments["events"]?.arrayValue else {
+            throw ToolError.invalidParameter("events array is required")
+        }
+
+        var results: [[String: Any]] = []
+
+        for (index, eventValue) in eventsArray.enumerated() {
+            guard let eventDict = eventValue.objectValue else {
+                results.append(["index": index, "success": false, "error": "Invalid event format"])
+                continue
+            }
+
+            guard let title = eventDict["title"]?.stringValue else {
+                results.append(["index": index, "success": false, "error": "title is required"])
+                continue
+            }
+            // Parse timezone first so naive datetimes use event timezone
+            let batchTimezone: TimeZone?
+            do {
+                batchTimezone = try parseTimezone(from: eventDict)
+            } catch {
+                results.append([
+                    "index": index,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "createEventsBatch",
+                        identifier: "\(index)",
+                        error: error
+                    )
+                ])
+                continue
+            }
+
+            guard let startStr = eventDict["start_time"]?.stringValue else {
+                results.append(["index": index, "success": false, "error": "start_time is required"])
+                continue
+            }
+            let startDate: Date
+            do {
+                startDate = try parseFlexibleDate(startStr, defaultTimezone: batchTimezone)
+            } catch {
+                results.append([
+                    "index": index,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "createEventsBatch",
+                        identifier: "\(index)",
+                        error: error
+                    )
+                ])
+                continue
+            }
+            guard let endStr = eventDict["end_time"]?.stringValue else {
+                results.append(["index": index, "success": false, "error": "end_time is required"])
+                continue
+            }
+            let endDate: Date
+            do {
+                endDate = try parseFlexibleDate(endStr, defaultTimezone: batchTimezone)
+            } catch {
+                results.append([
+                    "index": index,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "createEventsBatch",
+                        identifier: "\(index)",
+                        error: error
+                    )
+                ])
+                continue
+            }
+
+            do {
+                // #207: strict boolean per item, reported like every other per-item error.
+                let itemAllDay: Bool
+                do {
+                    itemAllDay = try InputValidation.requireOptionalBool(eventDict, key: "all_day") ?? false
+                } catch {
+                    results.append([
+                        "index": index,
+                        "success": false,
+                        "error": EventKitErrorSanitizer.writeFailureLog(
+                            handler: "createEventsBatch",
+                            identifier: "\(index)",
+                            error: error
+                        )
+                    ])
+                    continue
+                }
+                try rejectAllDayTimezoneConflict(allDay: itemAllDay, timezone: batchTimezone)   // #190
+                // Parse recurrence and structured location from batch item
+                let batchRecurrence = try parseRecurrenceRule(from: eventDict, defaultTimezone: batchTimezone, allowsExclusions: true)
+                let batchStructuredLocation = parseStructuredLocation(from: eventDict)
+
+                let batchNotes = eventDict["notes"]?.stringValue
+                let batchLocation = eventDict["location"]?.stringValue
+                try InputValidation.validateEventTextInput(title: title, notes: batchNotes, location: batchLocation, url: nil)
+
+                let result = try await eventKitManager.createEvent(
+                    title: title,
+                    startDate: startDate,
+                    endDate: endDate,
+                    notes: batchNotes,
+                    location: batchLocation,
+                    url: nil,
+                    calendarName: eventDict["calendar_name"]?.stringValue,
+                    calendarSource: eventDict["calendar_source"]?.stringValue,
+                    isAllDay: itemAllDay,
+                    alarmOffsets: nil,
+                    recurrenceRule: batchRecurrence,
+                    structuredLocation: batchStructuredLocation,
+                    timezone: batchTimezone
+                )
+                var entry: [String: Any] = [
+                    "index": index,
+                    "success": true,
+                    "event_id": result.event.eventIdentifier ?? "",
+                    "title": result.event.title ?? title
+                ]
+                if result.isDuplicate {
+                    entry["skipped"] = true
+                }
+                // #182 — per-item deterministic exclusion reporting (congruent for
+                // created AND skipped items, including [] — verify finding #12).
+                if let excluded = batchRecurrence?.excludedOccurrenceDates {
+                    entry["excluded_occurrence_dates"] = excluded.map { EventKitManager.formatExclusionDay($0, timezone: batchTimezone) }
+                    entry["exclusion_count"] = excluded.count
+                }
+                results.append(entry)
+            } catch {
+                results.append([
+                    "index": index,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "createEventsBatch",
+                        identifier: "\(index)",
+                        error: error
+                    )
+                ])
+            }
+        }
+
+        let successCount = results.filter { ($0["success"] as? Bool) == true && ($0["skipped"] as? Bool) != true }.count
+        let skippedCount = results.filter { ($0["skipped"] as? Bool) == true }.count
+        let failedCount = eventsArray.count - successCount - skippedCount
+        var response: [String: Any] = [
+            "total": eventsArray.count,
+            "succeeded": successCount,
+            "failed": failedCount,
+            "results": results
+        ]
+        if skippedCount > 0 {
+            response["skipped"] = skippedCount
+        }
+
+        // Collect unique titles from the batch to find similar existing events.
+        // Failures here are advisory-only — they don't affect batch success —
+        // but must be visible so callers know the hint is incomplete rather
+        // than treating an error as "no similar events exist".
+        let batchTitles = Set(eventsArray.compactMap { $0.objectValue?["title"]?.stringValue })
+        var similarHints: [[String: Any]] = []
+        var similarLookupErrors: [String: String] = [:]
+        let createdIds = Set(results.compactMap { $0["event_id"] as? String })
+        for title in batchTitles {
+            do {
+                let similar = try await eventKitManager.findSimilarEvents(title: title, limit: 3)
+                for event in similar {
+                    if let eid = event.eventIdentifier, createdIds.contains(eid) { continue }
+                    similarHints.append([
+                        "matched_title": title,
+                        "existing_title": event.title ?? "",
+                        "existing_calendar": event.calendar.title,
+                        "existing_date": dateFormatter.string(from: event.startDate),
+                        "existing_date_local": localDateFormatter.string(from: event.startDate)
+                    ])
+                }
+            } catch {
+                similarLookupErrors[title] = EventKitErrorSanitizer.writeFailureLog(
+                    handler: "findSimilarEvents",
+                    identifier: title,
+                    error: error
+                )
+            }
+        }
+        if !similarHints.isEmpty {
+            response["similar_events"] = similarHints
+        }
+        if !similarLookupErrors.isEmpty {
+            response["similar_events_errors"] = similarLookupErrors
+        }
+
+        return try formatJSON(response)
+    }
+
+    /// Feature 5: Check for conflicting events
+    private func handleCheckConflicts(arguments: [String: Value]) async throws -> String {
+        guard let startStr = arguments["start_time"]?.stringValue else {
+            throw ToolError.invalidParameter("start_time is required")
+        }
+        let startDate = try parseFlexibleDate(startStr)
+        guard let endStr = arguments["end_time"]?.stringValue else {
+            throw ToolError.invalidParameter("end_time is required")
+        }
+        let endDate = try parseFlexibleDate(endStr)
+
+        let calendarName = arguments["calendar_name"]?.stringValue
+        let calendarSource = arguments["calendar_source"]?.stringValue
+        let excludeEventId = arguments["exclude_event_id"]?.stringValue
+
+        let conflicts = try await eventKitManager.checkConflicts(
+            startDate: startDate,
+            endDate: endDate,
+            calendarName: calendarName,
+            calendarSource: calendarSource,
+            excludeEventId: excludeEventId
+        )
+
+        let result = conflicts.map { formatEventDict($0) }
+
+        let response: [String: Any] = [
+            "has_conflicts": !conflicts.isEmpty,
+            "conflict_count": conflicts.count,
+            "check_range": [
+                "start": dateFormatter.string(from: startDate),
+                "start_local": localDateFormatter.string(from: startDate),
+                "end": dateFormatter.string(from: endDate),
+                "end_local": localDateFormatter.string(from: endDate)
+            ],
+            "conflicts": result
+        ]
+        return try formatJSON(response)
+    }
+
+    /// Feature 6: Copy event to another calendar
+    private func handleCopyEvent(arguments: [String: Value]) async throws -> String {
+        guard let eventId = arguments["event_id"]?.stringValue else {
+            throw ToolError.invalidParameter("event_id is required")
+        }
+        guard let targetCalendar = arguments["target_calendar"]?.stringValue else {
+            throw ToolError.invalidParameter("target_calendar is required")
+        }
+
+        let targetCalendarSource = arguments["target_calendar_source"]?.stringValue
+        let deleteOriginal = try InputValidation.requireOptionalBool(arguments, key: "delete_original") ?? false
+
+        let newEvent = try await eventCopySource.copyEventValue(
+            identifier: eventId,
+            toCalendarName: targetCalendar,
+            toCalendarSource: targetCalendarSource,
+            deleteOriginal: deleteOriginal
+        )
+
+        let action = deleteOriginal ? "moved" : "copied"
+        return try actionResult(["action": action, "title": newEvent.title ?? "", "target_calendar": targetCalendar, "new_id": newEvent.eventIdentifier ?? "unknown"])
+    }
+
+    /// Feature 7: Move multiple events to another calendar
+    private func handleMoveEventsBatch(arguments: [String: Value]) async throws -> String {
+        guard let eventIds = arguments["event_ids"]?.arrayValue else {
+            throw ToolError.invalidParameter("event_ids array is required")
+        }
+        guard let targetCalendar = arguments["target_calendar"]?.stringValue else {
+            throw ToolError.invalidParameter("target_calendar is required")
+        }
+
+        let targetCalendarSource = arguments["target_calendar_source"]?.stringValue
+        let ids = eventIds.compactMap { $0.stringValue }
+        if ids.isEmpty {
+            throw ToolError.invalidParameter("event_ids must contain at least one event ID")
+        }
+
+        var results: [[String: Any]] = []
+
+        for eventId in ids {
+            do {
+                let event = try await eventCopySource.copyEventValue(
+                    identifier: eventId,
+                    toCalendarName: targetCalendar,
+                    toCalendarSource: targetCalendarSource,
+                    deleteOriginal: true  // Move = copy + delete original
+                )
+                results.append([
+                    "event_id": eventId,
+                    "success": true,
+                    "new_event_id": event.eventIdentifier ?? "",
+                    "title": event.title ?? ""
+                ])
+            } catch {
+                results.append([
+                    "event_id": eventId,
+                    "success": false,
+                    "error": EventKitErrorSanitizer.writeFailureLog(
+                        handler: "moveEventsBatch",
+                        identifier: eventId,
+                        error: error
+                    )
+                ])
+            }
+        }
+
+        let successCount = results.filter { ($0["success"] as? Bool) == true }.count
+        let response: [String: Any] = [
+            "total": ids.count,
+            "succeeded": successCount,
+            "failed": ids.count - successCount,
+            "target_calendar": targetCalendar,
+            "results": results
+        ]
+        return try formatJSON(response)
+    }
+
+    /// Delete a list of events, handling span="all" by calling deleteEventSeries per event.
+    /// items pairs each event ID with its occurrence date (for recurring event resolution).
+    private func deleteEventsWithSpan(
+        items: [(identifier: String, occurrenceDate: Date?)],
+        spanStr: String,
+        mode: String,
+        extraFields: [String: Any] = [:]
+    ) async throws -> String {
+        let deleteAll = spanStr == "all"
+
+        if deleteAll {
+            // Deduplicate IDs for series deletion (each series only needs one delete).
+            // #185 — routed through the manager's batch method so the whole call is
+            // ONE undo unit (per-id deleteEventSeries would push N separate entries).
+            let uniqueIds = Array(Set(items.map(\.identifier)))
+            let result = try await eventKitManager.deleteEventSeriesBatch(identifiers: uniqueIds)
+            var response: [String: Any] = [
+                "dry_run": false,
+                "mode": mode,
+                "total": uniqueIds.count,
+                "succeeded": result.successCount,
+                "failed": result.failedCount,
+                "span": "all"
+            ]
+            for (k, v) in extraFields { response[k] = v }
+            if !result.failures.isEmpty {
+                response["failures"] = result.failures.map { ["event_id": $0.identifier, "error": $0.error] }
+            }
+            return try formatJSON(response)
+        }
+
+        let span: EKSpan = spanStr == "future" ? .futureEvents : .thisEvent
+        let result = try await eventKitManager.deleteEventsBatch(items: items, span: span)
+        var response: [String: Any] = [
+            "dry_run": false,
+            "mode": mode,
+            "total": items.count,
+            "succeeded": result.successCount,
+            "failed": result.failedCount,
+            "span": spanStr
+        ]
+        for (k, v) in extraFields { response[k] = v }
+        if !result.failures.isEmpty {
+            response["failures"] = result.failures.map { ["event_id": $0.identifier, "error": $0.error] }
+        }
+        return try formatJSON(response)
+    }
+
+    /// Feature 8: Delete multiple events at once (by IDs or by date range)
+    private func handleDeleteEventsBatch(arguments: [String: Value]) async throws -> String {
+        let dryRun = try InputValidation.requireOptionalBool(arguments, key: "dry_run") ?? true
+        let spanStr = arguments["span"]?.stringValue ?? "this"
+
+        // Determine mode: by event_ids or by calendar + date range
+        if let eventIdsArray = arguments["event_ids"]?.arrayValue {
+            // Mode 1: Delete by event IDs
+            let eventIds = eventIdsArray.compactMap { $0.stringValue }
+            if eventIds.isEmpty {
+                throw ToolError.invalidParameter("event_ids must contain at least one event ID")
+            }
+
+            if dryRun {
+                // Preview mode: show what would be deleted.
+                // #27: drop event.title and event.calendar.title from the
+                // preview — both are attacker-controllable (malicious .ics
+                // invites, shared-calendar collaborators) and the handler is
+                // excluded from UntrustedContentWrapper.readTools. Echoing
+                // those raw here would bypass the wrapper boundary just like
+                // the original #21 F3 pattern. Callers who need titles pipe
+                // through list_events (which IS wrapped).
+                var preview: [[String: Any]] = []
+                for id in eventIds {
+                    do {
+                        let event = try await eventKitManager.getEvent(identifier: id)
+                        preview.append([
+                            "event_id": id,
+                            "start_date_local": localDateFormatter.string(from: event.startDate),
+                            "end_date_local": localDateFormatter.string(from: event.endDate)
+                        ])
+                    } catch {
+                        preview.append([
+                            "event_id": id,
+                            "error": EventKitErrorSanitizer.writeFailureLog(
+                                handler: "deleteEventsBatch",
+                                identifier: id,
+                                error: error
+                            )
+                        ])
+                    }
+                }
+                let response: [String: Any] = [
+                    "dry_run": true,
+                    "mode": "by_event_ids",
+                    "total": eventIds.count,
+                    "events_to_delete": preview,
+                    "message": "Set dry_run=false to execute deletion. Use list_events for human-readable titles/calendar names."
+                ]
+                return try formatJSON(response)
+            }
+
+            // Mode 1: no occurrence dates available from caller — pass nil
+            let batchItems = eventIds.map { (identifier: $0, occurrenceDate: nil as Date?) }
+            return try await deleteEventsWithSpan(
+                items: batchItems, spanStr: spanStr, mode: "by_event_ids"
+            )
+
+        } else if let calendarName = arguments["calendar_name"]?.stringValue {
+            // Mode 2: Delete by calendar + date range
+            let calendarSource = arguments["calendar_source"]?.stringValue
+            let beforeDate: Date? = try arguments["before_date"]?.stringValue.map { try parseFlexibleDate($0) }
+            let afterDate: Date? = try arguments["after_date"]?.stringValue.map { try parseFlexibleDate($0) }
+
+            if beforeDate == nil && afterDate == nil {
+                throw ToolError.invalidParameter("At least one of before_date or after_date is required for calendar-based deletion")
+            }
+
+            // Determine search range
+            let searchStart = afterDate ?? Date.distantPast
+            let searchEnd = beforeDate ?? Date.distantFuture
+
+            let events = try await eventKitManager.listEvents(
+                startDate: searchStart,
+                endDate: searchEnd,
+                calendarName: calendarName,
+                calendarSource: calendarSource
+            )
+
+            if dryRun {
+                // #27: drop event.title and event.calendar.title from the
+                // preview (see Mode 1 comment for rationale). The top-level
+                // `calendar` field here is the CALLER-SUPPLIED calendarName
+                // (echoed back for confirmation), not a per-event echo, so it
+                // stays — it's already whatever the caller specified.
+                let preview = events.map { event -> [String: Any] in
+                    [
+                        "event_id": event.eventIdentifier ?? "",
+                        "start_date_local": localDateFormatter.string(from: event.startDate),
+                        "end_date_local": localDateFormatter.string(from: event.endDate)
+                    ]
+                }
+                var response: [String: Any] = [
+                    "dry_run": true,
+                    "mode": "by_date_range",
+                    "calendar": calendarName,
+                    "total": events.count,
+                    "events_to_delete": preview,
+                    "message": "Set dry_run=false to execute deletion. Use list_events for human-readable titles."
+                ]
+                if let afterDate = afterDate { response["after_date"] = localDateFormatter.string(from: afterDate) }
+                if let beforeDate = beforeDate { response["before_date"] = localDateFormatter.string(from: beforeDate) }
+                return try formatJSON(response)
+            }
+
+            // Build items with per-occurrence dates (supports multiple occurrences of same series)
+            let batchItems: [(identifier: String, occurrenceDate: Date?)] = events.compactMap { event in
+                guard let eid = event.eventIdentifier else { return nil }
+                return (identifier: eid, occurrenceDate: event.startDate)
+            }
+
+            return try await deleteEventsWithSpan(
+                items: batchItems, spanStr: spanStr, mode: "by_date_range",
+                extraFields: ["calendar": calendarName]
+            )
+
+        } else {
+            throw ToolError.invalidParameter("Either event_ids or calendar_name (with before_date/after_date) is required")
+        }
+    }
+
+    /// Feature 9: Find duplicate events across calendars
+    private func handleFindDuplicateEvents(arguments: [String: Value]) async throws -> String {
+        guard let startStr = arguments["start_date"]?.stringValue else {
+            throw ToolError.invalidParameter("start_date is required")
+        }
+        let startDate = try parseFlexibleDate(startStr)
+        guard let endStr = arguments["end_date"]?.stringValue else {
+            throw ToolError.invalidParameter("end_date is required")
+        }
+        let endDate = try parseFlexibleDate(endStr)
+
+        var calendarNames: [String]?
+        if let namesArray = arguments["calendar_names"]?.arrayValue {
+            calendarNames = namesArray.compactMap { $0.stringValue }
+            if calendarNames?.isEmpty == true {
+                calendarNames = nil
+            }
+        }
+
+        let toleranceMinutes = try InputValidation.requireIntIfPresent(arguments, key: "tolerance_minutes", default: 5)
+
+        let duplicates = try await eventKitManager.findDuplicateEvents(
+            calendarNames: calendarNames,
+            startDate: startDate,
+            endDate: endDate,
+            toleranceMinutes: toleranceMinutes
+        )
+
+        let result = duplicates.map { pair -> [String: Any] in
+            [
+                "event1": [
+                    "id": pair.event1Id,
+                    "title": pair.event1Title,
+                    "calendar": pair.event1Calendar,
+                    "start_date": dateFormatter.string(from: pair.event1StartDate),
+                    "start_date_local": localDateFormatter.string(from: pair.event1StartDate)
+                ],
+                "event2": [
+                    "id": pair.event2Id,
+                    "title": pair.event2Title,
+                    "calendar": pair.event2Calendar,
+                    "start_date": dateFormatter.string(from: pair.event2StartDate),
+                    "start_date_local": localDateFormatter.string(from: pair.event2StartDate)
+                ],
+                "time_difference_seconds": pair.timeDifferenceSeconds
+            ]
+        }
+
+        let response: [String: Any] = [
+            "search_range": [
+                "start": dateFormatter.string(from: startDate),
+                "start_local": localDateFormatter.string(from: startDate),
+                "end": dateFormatter.string(from: endDate),
+                "end_local": localDateFormatter.string(from: endDate)
+            ],
+            "calendars_checked": calendarNames ?? ["all calendars"],
+            "tolerance_minutes": toleranceMinutes,
+            "duplicate_count": duplicates.count,
+            "duplicates": result
+        ]
+        return try formatJSON(response)
+    }
+
+    // MARK: - Event Formatting
+
+    /// Shared event dict builder for all event-returning handlers.
+    /// Includes attendees and organizer when present.
+    ///
+    /// Generic over `EventFormattingSource` (#103) — accepts both real `EKEvent`
+    /// and test `FakeFormattableEvent`. Emission rules unchanged (key set + conditional
+    /// branches preserved); only the type signature changed for runtime-anchored
+    /// drift detection. Wire format is identical.
+    func formatEventDict(
+        _ event: some EventFormattingSource,
+        detailLevel: String = "standard",
+        displayTimezone: TimeZone? = nil,
+        fields: Set<String>? = nil
+    ) -> [String: Any] {
+        let tz = displayTimezone ?? event.formatSourceTimeZone
+        var dict: [String: Any] = [
+            "id": event.formatID ?? "",
+            "title": event.formatTitle ?? "",
+            "start_date": dateFormatter.string(from: event.formatStartDate),
+            "start_date_local": formatLocal(event.formatStartDate, in: tz),
+            "end_date": dateFormatter.string(from: event.formatEndDate),
+            "end_date_local": formatLocal(event.formatEndDate, in: tz),
+            "timezone": (event.formatSourceTimeZone ?? TimeZone.current).identifier,
+            "is_all_day": event.formatIsAllDay,
+            "calendar": event.formatCalendarTitle
+        ]
+        if let location = event.formatLocation { dict["location"] = location }
+        if fields != nil || detailLevel != "summary" {
+            if let notes = event.formatNotes { dict["notes"] = notes }
+            if let url = event.formatURL { dict["url"] = url.absoluteString }
+            if let rulesFragment = event.recurrenceRulesFragment {
+                dict["is_recurring"] = true
+                dict["recurrence_rules"] = rulesFragment
+                dict["event_recurrence_rules"] = rulesFragment
+            }
+            if let structuredFragment = event.structuredLocationFragment {
+                dict["structured_location"] = structuredFragment
+            }
+            if let attendees = event.attendeesFragment, !attendees.isEmpty {
+                dict["attendees"] = attendees
+            }
+            if let organizer = event.organizerFragment {
+                dict["organizer"] = organizer
+            }
+        }
+        if let fields = fields {
+            let allowed = fields.union(["id"])
+            return dict.filter { allowed.contains($0.key) }
+        }
+        return dict
+    }
+
+    // MARK: - Helpers
+
+    /// Convert EKSourceType to human-readable string
+    private func sourceTypeString(_ sourceType: EKSourceType) -> String {
+        switch sourceType {
+        case .local: return "Local"
+        case .exchange: return "Exchange"
+        case .calDAV: return "CalDAV"
+        case .mobileMe: return "iCloud"
+        case .subscribed: return "Subscribed"
+        case .birthdays: return "Birthdays"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    /// Parse flexible date formats, supporting:
+    /// 1. Full ISO8601: "2026-02-06T14:00:00+08:00"
+    /// 2. ISO8601 without timezone: "2026-02-06T14:00:00" (assumes system timezone)
+    /// 3. Date only: "2026-02-06" (00:00:00 system timezone)
+    /// 4. Time only: "14:00" or "14:00:00" (today at that time)
+    /// Parse a flexible date string. When `defaultTimezone` is provided and the
+    /// string has no explicit offset, interpret the time in that timezone instead
+    /// of the system timezone. Strings with explicit offsets (+XX:XX or Z) are
+    /// always parsed correctly regardless of this parameter.
+    private func parseFlexibleDate(_ string: String, defaultTimezone: TimeZone? = nil) throws -> Date {
+        // 1. Full ISO8601 (with timezone) — offset is explicit, no ambiguity
+        if let date = dateFormatter.date(from: string) {
+            return date
+        }
+
+        let tz = defaultTimezone ?? TimeZone.current
+
+        // 2. ISO8601 without timezone (e.g., "2026-02-06T14:00:00")
+        if string.contains("T") && !string.contains("+") && !string.contains("Z") {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            formatter.timeZone = tz
+            if let date = formatter.date(from: string) {
+                return date
+            }
+        }
+
+        // 3. Date only (e.g., "2026-02-06")
+        if string.count == 10 && string.contains("-") && !string.contains("T") {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy-MM-dd"
+            formatter.timeZone = tz
+            if let date = formatter.date(from: string) {
+                return date
+            }
+        }
+
+        // 4. Time only (e.g., "14:00" or "14:00:00")
+        if !string.contains("-") && string.contains(":") {
+            let components = string.split(separator: ":")
+            if components.count >= 2,
+               let hour = Int(components[0]),
+               let minute = Int(components[1]) {
+                let second = components.count >= 3 ? Int(components[2]) ?? 0 : 0
+                var cal = Calendar.current
+                cal.timeZone = tz
+                let now = Date()
+                var dc = cal.dateComponents([.year, .month, .day], from: now)
+                dc.hour = hour
+                dc.minute = minute
+                dc.second = second
+                if let date = cal.date(from: dc) {
+                    return date
+                }
+            }
+        }
+
+        throw ToolError.invalidParameter("'\(string)' is not a valid date. Supported formats: ISO8601 (2026-02-06T14:00:00+08:00), datetime (2026-02-06T14:00:00), date (2026-02-06), time (14:00)")
+    }
+
+    /// Get date range for quick time shortcuts
+    /// - Parameters:
+    ///   - shortcut: The time range shortcut (today, this_week, etc.)
+    ///   - weekStartsOn: First day of week setting ("system", "monday", "sunday", "saturday")
+    /// - Returns: Tuple of (start date, end date, effective week start day name)
+    private func getDateRange(for shortcut: String, weekStartsOn: String = "system") -> (start: Date, end: Date, effectiveWeekStart: String) {
+        var calendar = Calendar.current
+        let now = Date()
+        let startOfToday = calendar.startOfDay(for: now)
+
+        // Determine effective first weekday
+        let effectiveWeekStart: String
+        switch weekStartsOn {
+        case "monday":
+            calendar.firstWeekday = 2
+            effectiveWeekStart = "monday"
+        case "sunday":
+            calendar.firstWeekday = 1
+            effectiveWeekStart = "sunday"
+        case "saturday":
+            calendar.firstWeekday = 7
+            effectiveWeekStart = "saturday"
+        default: // "system"
+            // Keep system default (Calendar.current.firstWeekday)
+            switch calendar.firstWeekday {
+            case 1: effectiveWeekStart = "sunday"
+            case 2: effectiveWeekStart = "monday"
+            case 7: effectiveWeekStart = "saturday"
+            default: effectiveWeekStart = "day_\(calendar.firstWeekday)"
+            }
+        }
+
+        switch shortcut {
+        case "today":
+            return (startOfToday, calendar.date(byAdding: .day, value: 1, to: startOfToday)!, effectiveWeekStart)
+        case "tomorrow":
+            let tomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday)!
+            return (tomorrow, calendar.date(byAdding: .day, value: 1, to: tomorrow)!, effectiveWeekStart)
+        case "this_week":
+            let weekStart = calendar.date(from: calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now))!
+            return (weekStart, calendar.date(byAdding: .day, value: 7, to: weekStart)!, effectiveWeekStart)
+        case "next_week":
+            let thisWeekStart = calendar.date(from: calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: now))!
+            let nextWeekStart = calendar.date(byAdding: .weekOfYear, value: 1, to: thisWeekStart)!
+            return (nextWeekStart, calendar.date(byAdding: .day, value: 7, to: nextWeekStart)!, effectiveWeekStart)
+        case "this_month":
+            let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: now))!
+            return (monthStart, calendar.date(byAdding: .month, value: 1, to: monthStart)!, effectiveWeekStart)
+        case "next_7_days":
+            return (startOfToday, calendar.date(byAdding: .day, value: 7, to: startOfToday)!, effectiveWeekStart)
+        case "next_30_days":
+            return (startOfToday, calendar.date(byAdding: .day, value: 30, to: startOfToday)!, effectiveWeekStart)
+        default:
+            // Default to today
+            return (startOfToday, calendar.date(byAdding: .day, value: 1, to: startOfToday)!, effectiveWeekStart)
+        }
+    }
+
+    // MARK: - Recurrence & Location Helpers
+
+    /// #182 verify fix (finding #3) — a top-level `excluded_occurrence_dates` (outside
+    /// the `recurrence` object) was silently dropped: `parseRecurrenceRule` never sees
+    /// top-level keys, MCP SDK does no argument validation, and the schemas don't set
+    /// `additionalProperties: false`. Reject explicitly at every event/reminder handler
+    /// that parses recurrence (#101 F2 — never silently drop).
+    /// #190 — all_day + timezone must be rejected, not silently degraded: EventKit
+    /// keeps all-day events as floating calendar days (timeZone = nil); setting a
+    /// timezone after isAllDay strips the all-day flag, shifts occurrence days
+    /// across the dateline, and silently defeats #182 exclusions (#186 on-device).
+    private func rejectAllDayTimezoneConflict(allDay: Bool, timezone: TimeZone?) throws {
+        if allDay, timezone != nil {
+            throw ToolError.invalidParameter("all_day events are floating calendar days — timezone does not apply. Omit timezone (date-only start/end already name the calendar day), or set all_day to false for a timed event.")
+        }
+    }
+
+    private func rejectMisplacedExclusions(in arguments: [String: Value]) throws {
+        if arguments["excluded_occurrence_dates"] != nil {
+            throw ToolError.invalidParameter("excluded_occurrence_dates must be inside the recurrence object (supported on create_event and create_events_batch only) — it is not a top-level parameter")
+        }
+    }
+
+    private func parseRecurrenceRule(from arguments: [String: Value], defaultTimezone: TimeZone? = nil, allowsExclusions: Bool = false) throws -> RecurrenceRuleInput? {
+        try rejectMisplacedExclusions(in: arguments)
+        // #184 — present-but-wrong-type must throw, not silently drop (#101 F2):
+        // a string like "recurrence": "daily" used to vanish, creating a
+        // NON-recurring event while the response looked successful.
+        guard let recurrenceValue = arguments["recurrence"] else { return nil }
+        guard let recurrenceDict = recurrenceValue.objectValue else {
+            throw ToolError.invalidParameter("recurrence must be an object (e.g. {\"frequency\": \"daily\"}), got a non-object value")
+        }
+
+        guard let freqStr = recurrenceDict["frequency"]?.stringValue else {
+            throw ToolError.invalidParameter("recurrence.frequency is required")
+        }
+
+        let frequency: RecurrenceRuleInput.Frequency
+        switch freqStr {
+        case "daily": frequency = .daily
+        case "weekly": frequency = .weekly
+        case "monthly": frequency = .monthly
+        case "yearly": frequency = .yearly
+        default: throw ToolError.invalidParameter("Invalid frequency: \(freqStr). Use daily/weekly/monthly/yearly.")
+        }
+
+        let interval = try InputValidation.requireIntIfPresent(recurrenceDict, key: "interval", default: 1)
+        // #182 verify fixes (findings #4, #9) — present-but-wrong-type must throw, not
+        // silently drop (#101 F2): a JSON-number end_date used to vanish, taking the
+        // only implemented pre-save window bound with it; a stringly-typed
+        // occurrence_count vanished while its sibling `interval` threw.
+        var endDate: Date?
+        if let endDateValue = recurrenceDict["end_date"] {
+            guard let s = endDateValue.stringValue else {
+                throw ToolError.invalidParameter("recurrence.end_date must be a date string (e.g. \"2026-09-30\"), got a non-string value")
+            }
+            endDate = try parseFlexibleDate(s, defaultTimezone: defaultTimezone)
+        }
+        var occurrenceCount: Int?
+        if let countValue = recurrenceDict["occurrence_count"] {
+            guard let n = countValue.intValue else {
+                throw ToolError.invalidParameter("recurrence.occurrence_count must be an integer, got a non-integer value")
+            }
+            occurrenceCount = n
+        }
+
+        var daysOfWeek: [Int]?
+        if let days = recurrenceDict["days_of_week"]?.arrayValue {
+            daysOfWeek = try days.enumerated().map { idx, v in
+                guard let n = v.intValue else {
+                    throw ToolError.invalidParameter("recurrence.days_of_week[\(idx)] must be an integer 1-7")
+                }
+                guard (1...7).contains(n) else {
+                    throw ToolError.invalidParameter("recurrence.days_of_week[\(idx)] must be in range 1-7 (1=Sunday, 7=Saturday), got \(n)")
+                }
+                return n
+            }
+        }
+
+        var daysOfMonth: [Int]?
+        if let days = recurrenceDict["days_of_month"]?.arrayValue {
+            daysOfMonth = try days.enumerated().map { idx, v in
+                guard let n = v.intValue else {
+                    throw ToolError.invalidParameter("recurrence.days_of_month[\(idx)] must be an integer")
+                }
+                guard (1...31).contains(n) else {
+                    throw ToolError.invalidParameter("recurrence.days_of_month[\(idx)] must be in range 1-31, got \(n)")
+                }
+                return n
+            }
+        }
+
+        // #182 — excluded_occurrence_dates: parse + validate with zero mutation.
+        // Caller gating: only create_event / create_events_batch pass
+        // allowsExclusions=true; update_event / create_reminder share this parser
+        // and must reject the field EXPLICITLY (never silently drop — #101 F2 rule).
+        var excludedDates: [Date]?
+        if let excludedValue = recurrenceDict["excluded_occurrence_dates"] {
+            guard allowsExclusions else {
+                throw ToolError.invalidParameter("recurrence.excluded_occurrence_dates is only supported on create_event and create_events_batch. To exclude occurrences of an existing series, use delete_event with span:\"this\".")
+            }
+            guard let arr = excludedValue.arrayValue else {
+                throw ToolError.invalidParameter("recurrence.excluded_occurrence_dates must be an array of date strings")
+            }
+            guard arr.count <= 100 else {
+                throw ToolError.invalidParameter("recurrence.excluded_occurrence_dates supports at most 100 dates, got \(arr.count)")
+            }
+            var normalizeCal = Calendar.current
+            if let tz = defaultTimezone { normalizeCal.timeZone = tz }
+            var seenDays = Set<Date>()
+            let parsed: [Date] = try arr.enumerated().map { idx, v in
+                guard let s = v.stringValue else {
+                    throw ToolError.invalidParameter("recurrence.excluded_occurrence_dates[\(idx)] must be a date string")
+                }
+                let date = try parseFlexibleDate(s, defaultTimezone: defaultTimezone)
+                let day = normalizeCal.startOfDay(for: date)
+                guard seenDays.insert(day).inserted else {
+                    throw ToolError.invalidParameter("recurrence.excluded_occurrence_dates[\(idx)] duplicates an earlier date (\(s) normalizes to the same calendar day)")
+                }
+                return date
+            }
+            // #182 verify fix (finding #12) — keep the explicit empty array (a legal
+            // no-op) instead of folding it into "not provided", so the response can
+            // echo `excluded_occurrence_dates: []` + `exclusion_count: 0`.
+            excludedDates = parsed
+        }
+
+        return RecurrenceRuleInput(
+            frequency: frequency,
+            interval: interval,
+            endDate: endDate,
+            occurrenceCount: occurrenceCount,
+            daysOfWeek: daysOfWeek,
+            daysOfMonth: daysOfMonth,
+            excludedOccurrenceDates: excludedDates
+        )
+    }
+
+    private func parseStructuredLocation(from arguments: [String: Value]) -> StructuredLocationInput? {
+        guard let dict = arguments["structured_location"]?.objectValue else { return nil }
+        guard let title = dict["title"]?.stringValue else { return nil }
+        return StructuredLocationInput(
+            title: title,
+            latitude: dict["latitude"]?.doubleValue,
+            longitude: dict["longitude"]?.doubleValue,
+            radius: dict["radius"]?.doubleValue
+        )
+    }
+
+    private func parseTimezone(from arguments: [String: Value]) throws -> TimeZone? {
+        guard let tzString = arguments["timezone"]?.stringValue else { return nil }
+        guard let tz = TimeZone(identifier: tzString) else {
+            throw ToolError.invalidParameter("Invalid timezone identifier: '\(tzString)'. Use IANA format (e.g., 'Europe/Berlin', 'America/New_York', 'Asia/Taipei').")
+        }
+        return tz
+    }
+
+    private func parseLocationTrigger(from arguments: [String: Value]) throws -> LocationTriggerInput? {
+        guard let dict = arguments["location_trigger"]?.objectValue else { return nil }
+        guard let title = dict["title"]?.stringValue else {
+            throw ToolError.invalidParameter("location_trigger.title is required")
+        }
+        guard let lat = dict["latitude"]?.doubleValue else {
+            throw ToolError.invalidParameter("location_trigger.latitude is required")
+        }
+        guard let lon = dict["longitude"]?.doubleValue else {
+            throw ToolError.invalidParameter("location_trigger.longitude is required")
+        }
+        let radius = dict["radius"]?.doubleValue ?? 100
+        let proximityStr = dict["proximity"]?.stringValue ?? "enter"
+        let proximity: EKAlarmProximity = proximityStr == "leave" ? .leave : .enter
+
+        return LocationTriggerInput(
+            title: title, latitude: lat, longitude: lon,
+            radius: radius, proximity: proximity
+        )
+    }
+
+    // (#103 D4) `formatRecurrenceRule` moved to free function in
+    // `EventFormattingSource.swift` so EKEvent extension's
+    // `recurrenceRulesFragment` accessor can call it without needing access
+    // to a Server instance method.
+
+    // MARK: - Tag Utilities
+
+    /// Extract #tags from notes string, returning (clean notes without tag line, array of tags)
+    private func extractTags(from notes: String?) -> (cleanNotes: String?, tags: [String]) {
+        ReminderTags.extract(from: notes)
+    }
+
+    /// Build notes string by combining user notes with tags
+    private func buildNotesWithTags(notes: String?, tags: [String]) -> String? {
+        let cleanTags = tags.map { $0.hasPrefix("#") ? String($0.dropFirst()) : $0 }
+            .filter { !$0.isEmpty }
+
+        if cleanTags.isEmpty {
+            return notes
+        }
+
+        let tagLine = cleanTags.map { "#\($0)" }.joined(separator: " ")
+
+        if let notes = notes, !notes.isEmpty {
+            return "\(notes)\n\(tagLine)"
+        } else {
+            return tagLine
+        }
+    }
+
+    /// Merge tags into existing notes: remove old tag line, append new tags
+    private func mergeTagsIntoNotes(existingNotes: String?, newTags: [String]?, clearTags: Bool) -> String? {
+        let (cleanNotes, _) = extractTags(from: existingNotes)
+
+        if clearTags {
+            return cleanNotes
+        }
+
+        guard let tags = newTags, !tags.isEmpty else {
+            return existingNotes  // No tag change requested, keep as-is
+        }
+
+        return buildNotesWithTags(notes: cleanNotes, tags: tags)
+    }
+
+}
+
+// MARK: - Tool Error
+
+enum ToolError: LocalizedError {
+    case invalidParameter(_ message: String)
+    case unknownTool(_ name: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidParameter(let message):
+            return "Invalid parameter: \(message)"
+        case .unknownTool(let name):
+            return "Unknown tool: \(name)"
+        }
+    }
+}
+
+extension ToolError: TrustedErrorMessage {}
